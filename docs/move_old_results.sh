@@ -40,6 +40,6 @@ done
 rmdir "$old" 2>/dev/null || true
 move_contents models/missformer/outputs models/missformer/Results/predictions
 
-mkdir -p models/swinunet/Results/{diva,udiadsbib_fs,a2} \
+mkdir -p models/swinunet/Results/{diva,udiadsbib,udiadsbib_fs,a2} \
          models/swinunet/Results/no_focal_loss/UDIADS_BIB_MS/Syr341 \
          models/{missformer,sstrans}/Results/no_focal_loss/{UDIADS_BIB_MS,UDIADS_BIB_FS,DIVAHISDB}

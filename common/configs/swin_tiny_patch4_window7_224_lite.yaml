@@ -1,16 +1,12 @@
 MODEL:
   TYPE: swin
-  NAME: swin_tiny_patch4_window7_448
+  NAME: swin_tiny_patch4_window7_224
   DROP_PATH_RATE: 0.2
- # DROP_RATE: 0.2 #original droprate
-  #PRETRAIN_CKPT: "../../pretrained_ckpt/swin_tiny_patch4_window7_224.pth" 
-  PRETRAIN_CKPT: "../../pretrained_ckpt/simmim_pretrain_swin_base_divahisdb_swinunet.pth" 
-  #PRETRAIN_CKPT: "../../pretrained_ckpt/simmim_pretrain__swin_base__img192_window6__100ep.pth"
-  NUM_CLASSES: 6
+  PRETRAIN_CKPT: "../../pretrained_ckpt/swin_tiny_patch4_window7_224.pth"
   SWIN:
     FINAL_UPSAMPLE: "expand_first"
-    EMBED_DIM: 128 #96 for swin_tiny  
-    DEPTHS: [ 2, 2, 18, 2 ] # [2, 2, 2, 2] for swin_tiny
-    DECODER_DEPTHS: [ 2, 2, 2, 1] # [2, 2, 2, 1] for swin_tiny
-    NUM_HEADS: [ 4, 8, 16, 32 ] # [3, 6, 12, 24] for swin_tiny
+    EMBED_DIM: 96
+    DEPTHS: [ 2, 2, 2, 2 ]
+    DECODER_DEPTHS: [ 2, 2, 2, 1]
+    NUM_HEADS: [ 3, 6, 12, 24 ]
     WINDOW_SIZE: 7

@@ -6,14 +6,17 @@ MODEL:
   #   "../../pretrained_ckpt/simmim_pretrain__swin_base__img192_window6__100ep.pth"
   # or a Hybrid-1 checkpoint trained on another dataset. "none": random decoder weights.
   # A missing file is an error.
-  PRETRAIN_CKPT: "../../pretrained_ckpt/simmim_network_divahisdb.pth"
+  #PRETRAIN_CKPT: "../../pretrained_ckpt/simmim_finetune__swin_base__img224_window7__100ep.pth"
+  #PRETRAIN_CKPT: "../../pretrained_ckpt/simmim_pretrain_swin_base_divahisdb_network.pth"
+  #PRETRAIN_CKPT: "../../pretrained_ckpt/swin_tiny_patch4_window7_224.pth"
+  PRETRAIN_CKPT: "../../pretrained_ckpt/simmim_udiadsbib_best_model_latest_.pth"
   SWIN:
     # DECODER_DEPTHS, EMBED_DIM and NUM_HEADS are only used without a checkpoint. Otherwise
     # they are read from it (Swin-Base: [2, 2, 18, 2], 128, [4, 8, 16, 32]).
     # Order: H/4, H/8, H/16, H/32. The bottleneck at H/32 always has two blocks.
-    DECODER_DEPTHS: [2, 2, 2, 1]
-    EMBED_DIM: 96
-    NUM_HEADS: [3, 6, 12, 24]
+    DECODER_DEPTHS: [2, 2, 18, 2] #old value: 2,2,2,1
+    EMBED_DIM: 128                 #old value: 96
+    NUM_HEADS: [4, 8, 16, 32]      #old value: 3,6,12,24
     WINDOW_SIZE: 7
     MLP_RATIO: 4.0
     QKV_BIAS: True
