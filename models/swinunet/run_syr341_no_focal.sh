@@ -1,7 +1,7 @@
 #!/bin/bash -l
 #SBATCH --job-name=swinunet_syr341
-#SBATCH --output=All_Results_with_No_FocalLoss/swinunet/UDIADS_BIB_MS/Syr341/train_test_syr341_%j.out
-#SBATCH --error=All_Results_with_No_FocalLoss/swinunet/UDIADS_BIB_MS/Syr341/train_test_syr341_%j.out
+#SBATCH --output=./Results/no_focal_loss/UDIADS_BIB_MS/Syr341/train_test_syr341_%j.out
+#SBATCH --error=./Results/no_focal_loss/UDIADS_BIB_MS/Syr341/train_test_syr341_%j.out
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
@@ -37,7 +37,7 @@ python3 train.py \
     --max_epochs 300 \
     --patience 30 \
     --use_patched_data \
-    --output_dir "All_Results_with_No_FocalLoss/swinunet/UDIADS_BIB_MS/Syr341"
+    --output_dir "./Results/no_focal_loss/UDIADS_BIB_MS/Syr341"
 
 echo "=== Training Completed ==="
 
@@ -51,6 +51,6 @@ python3 test.py \
     --cfg "../../common/configs/swin_tiny_patch4_window7_224_lite.yaml" \
     --use_patched_data \
     --is_savenii \
-    --output_dir "All_Results_with_No_FocalLoss/swinunet/UDIADS_BIB_MS/Syr341"
+    --output_dir "./Results/no_focal_loss/UDIADS_BIB_MS/Syr341"
 
 echo "=== Testing Completed ==="

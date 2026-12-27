@@ -11,27 +11,29 @@ Transformer_Models/
 │   │   ├── train.py                 # SSTrans training script
 │   │   ├── test.py                  # SSTrans testing script
 │   │   ├── trainer.py               # SSTrans-specific trainer
-│   │   ├── run.sh                   # SSTrans execution script
-│   │   ├── Only_Smart.py            # Smart attention mechanism
+│   │   ├── run_*.sh, test_*.sh      # Run scripts (see "Run Individual Models")
+│   │   ├── smart_swin_transformer.py  # Smart attention mechanism
 │   │   ├── vision_transformer.py    # SSTrans model implementation
 │   │   ├── modules.py               # SSTrans modules
-│   │   └── ...                      # Other SSTrans-specific files
+│   │   ├── logs/                    # Older training and test logs
+│   │   └── Results/                 # Training results
 │   ├── swinunet/                    # Swin Transformer U-Net
 │   │   ├── train.py                 # SwinUnet training script
 │   │   ├── test.py                  # SwinUnet testing script
 │   │   ├── trainer.py               # SwinUnet-specific trainer
-│   │   ├── run.sh                   # SwinUnet execution script
+│   │   ├── run_*.sh, test_*.sh      # Run scripts
 │   │   ├── swin_transformer_unet_skip_expand_decoder_sys.py  # Main model
 │   │   ├── vision_transformer.py    # Vision transformer components
-│   │   └── ...                      # Other SwinUnet-specific files
+│   │   └── Results/                 # Training results (no_focal_loss/ = runs without focal loss)
 │   ├── missformer/                  # MissFormer 
 │   │   ├── train.py                 # MissFormer training script
 │   │   ├── test.py                  # MissFormer testing script
 │   │   ├── trainer.py               # MissFormer-specific trainer
-│   │   ├── run.sh                   # MissFormer execution script
+│   │   ├── run_*.sh, test_*.sh      # Run scripts
 │   │   ├── MISSFormer.py            # MissFormer model implementation
 │   │   ├── segformer.py             # SegFormer backbone
-│   │   └── ...                      # Other MissFormer-specific files
+│   │   ├── tools/                   # Prediction for single images, whole pages and folders
+│   │   └── Results/                 # Training results and predictions/
 │   ├── hybrid/                      # Hybrid CNN-Transformer Models
 │   │   ├── hybrid2/                 # Swin-EfficientNet Hybrid (Enhanced)
 │   │   │   ├── model.py             # Main hybrid model
@@ -67,14 +69,16 @@ Transformer_Models/
 │   └── configs/                     # Configuration files
 │       ├── config.py                # Configuration management
 │       └── swin_tiny_patch4_window7_224_lite.yaml  # SSTrans config
+├── docs/                            # Thesis description, script for moving old result folders
 ├── pretrained_ckpt/                 # Pre-trained checkpoints
-├── logs/                            # Training logs
+├── logs/                            # Created by some run scripts
 ├── U-DIADS-Bib-MS/                  # U-DIADS-Bib-MS dataset (original)
 ├── U-DIADS-Bib-MS_patched/          # U-DIADS-Bib-MS dataset (patched)
 ├── U-DIADS-Bib-FS/                  # U-DIADS-Bib-FS dataset (original)
 ├── U-DIADS-Bib-FS_patched/          # U-DIADS-Bib-FS dataset (patched)
 ├── DivaHisDB/                       # DivaHisDB dataset (original)
 ├── DivaHisDB_patched/               # DivaHisDB dataset (patched)
+├── generate_patches.py              # Cuts the original pages into patches
 ├── requirements.txt                 # Python dependencies
 └── README.md                        # This file
 ```
@@ -103,15 +107,15 @@ Each model has its own execution script:
 ```bash
 # SSTrans (Smart Swin Transformer with attention mechanisms)
 cd models/sstrans
-./run.sh
+./run_udiads_ms.sh
 
 # SwinUnet (Standard Swin Transformer U-Net)
 cd models/swinunet
-./run.sh
+./run_udiads_ms_simmim.sh
 
 # MissFormer (Multi-scale Transformer with SegFormer backbone)
 cd models/missformer
-./run.sh
+./run_udiads_ms.sh
 
 # Hybrid2 (SwinUnet encoder + Enhanced EfficientNet decoder)
 cd models/hybrid
@@ -121,6 +125,25 @@ cd models/hybrid
 cd models/network
 ./run.sh
 ```
+
+Scripts named `run_*` train and test, scripts named `test_*` only test:
+
+| Model | Script | Dataset | Notes |
+|---|---|---|---|
+| sstrans | `run_udiads_ms.sh` | U-DIADS-Bib MS | |
+| | `run_udiads_fs.sh` | U-DIADS-Bib FS | |
+| | `run_divahisdb.sh` | DivaHisDB | |
+| | `run_udiads_ms_latin2.sh`, `test_udiads_ms_latin2.sh` | U-DIADS-Bib MS | Latin2 only |
+| swinunet | `run_udiads_ms_simmim.sh` | U-DIADS-Bib MS | SimMIM Swin-Base config |
+| | `run_udiads_ms_no_focal.sh` | U-DIADS-Bib MS | `swin_tiny_..._lite.yaml` config, `Results/no_focal_loss/` |
+| | `run_syr341_no_focal.sh` | U-DIADS-Bib MS | Syr341 only, `swin_tiny_..._lite.yaml` config, `Results/no_focal_loss/` |
+| | `run_udiads_fs.sh` | U-DIADS-Bib FS | `swin_tiny_..._lite.yaml` config |
+| | `test_divahisdb_simmim.sh` | DivaHisDB | CB55, SimMIM Swin-Base config |
+| missformer | `run_udiads_ms.sh` | U-DIADS-Bib MS | |
+| | `run_udiads_fs.sh` | U-DIADS-Bib FS | |
+| | `test_divahisdb.sh` | DivaHisDB | |
+
+SLURM does not create the folder in `#SBATCH --output`. Run `bash docs/move_old_results.sh` once from the repository root: it creates these folders for sstrans, swinunet and missformer, and moves results from the old folder names (`All_Results_with_No_FocalLoss/`, `outputs/`).
 
 ### Custom Training
 
@@ -196,15 +219,15 @@ python3 train.py \
   - **Swin Transformer Encoder**: 4 stages (96→192→384→768 dim)
   - **Bottleneck**: 2 Swin Transformer blocks (768 dim, 24 heads)
   - **EfficientNet-B4 Decoder**: MBConv blocks with channel progression
-  - **Smart Skip Connections**: Attention-based feature fusion
+  - **Skip Connection Fusion** (`--fusion_method`): `simple` (concatenation), `smart` (the encoder feature is filtered by CBAM first, same as `--use_smart_skip`) or `fourier`
   - **Positional Embeddings**: 2D learnable positional embeddings
-  - **Deep Supervision**: Optional multi-resolution auxiliary outputs
+  - **Deep Supervision**: Optional auxiliary outputs at H/16, H/8 and H/4
   - **CBAM Attention**: Optional channel and spatial attention
-  - **Feature Refinement**: Gradual channel reduction with residual connections
+  - **Multi-Scale Aggregation**: Optional context from all encoder stages, added to the deepest feature
+  - **Detail Branch** (`--use_detail_branch`): Optional half-resolution image features for thin strokes
 - **Training**: Advanced with balanced sampling and class-aware augmentation
 - **Loss Function**: Combined CE, Focal (γ=2.0), and Dice losses
 - **Optimizer**: AdamW with differential learning rates
-- **Variants**: B0 (lightweight), B4 (balanced), B5 (heavy)
 - **Decoder Options**: EfficientNet-B4, ResNet50, or simple CNN decoder
 
 ### Network (EfficientNet-Swin Transformer)
@@ -216,22 +239,29 @@ python3 train.py \
   - **Bottleneck**: Optional 2 Swin Transformer blocks or MSFA+MCT hybrid bottleneck
   - **Skip Connection Fusion**: Multiple fusion methods:
     - `simple`: Basic concatenation + linear projection
-    - `smart`: Attention-based fusion (cross-attention between encoder/decoder)
+    - `smart`: Cross-attention (encoder tokens query the decoder tokens), then concatenation
     - `fourier`: Fourier feature fusion for frequency domain integration
     - `gcff`: Global Context Feature Fusion (from MSAGHNet)
-  - **Deep Supervision**: Optional multi-resolution auxiliary outputs (all upsampled to full resolution)
+  - **Deep Supervision**: Optional multi-resolution auxiliary outputs at H/16, H/8 and H/4 (the labels are downsampled)
   - **Multi-Scale Aggregation**: Optional fusion of all encoder scales in bottleneck
-  - **SE-MSFE**: Optional Squeeze-Excitation Multi-Scale Feature Extraction (replaces MBConv in EfficientNet)
+  - **SE-MSFE**: Optional Squeeze-Excitation Multi-Scale Feature Extraction (replaces the depthwise convolutions of the first EfficientNet stage)
+  - **Detail Branch** (`--use_detail_branch`): Optional H/2 encoder feature in the segmentation head for thin strokes
   - **Normalization**: GroupNorm (default) or LayerNorm for better small-batch training
 - **Training**: Advanced with class imbalance handling
-  - **Class Weighting**: Effective Number of Samples (ENS) method with capping
+  - **Class Weighting**: 1/sqrt(pixel frequency), or Effective Number of Samples counted in patches with `--use_cb_loss`; the largest weight is capped at 10x the smallest
   - **Balanced Sampling**: Optional continuous rarity-based oversampling
   - **Loss Function**: Combined CE, Focal (γ=3.0), and Dice losses (configurable weighting)
-  - **Optimizer**: AdamW with weight_decay=0.01
+  - **Optimizer**: AdamW with separate learning rates and weight decay for encoder, bottleneck and decoder
   - **Scheduler**: CosineAnnealingWarmRestarts, ReduceLROnPlateau, or OneCycleLR
   - **Mixed Precision**: AMP support for faster training
-- **Validation**: Sliding window on full images with per-class metrics
+- **Validation**: mIoU and F1 over all validation patches; the model with the best mIoU is kept (`--selection_metric`)
 - **Visualization**: GradCAM support for model interpretability
+
+### Notes on both hybrid models
+- Training and testing share `common/utils/segmentation_training.py`, `segmentation_testing.py` and `pretrained.py`.
+- `MODEL.PRETRAIN_CKPT` accepts SimMIM and Swin checkpoints, SwinUnet checkpoints, and hybrid checkpoints trained on another dataset. Embedding size and depths of the Hybrid-1 decoder are read from the file. A missing or incompatible file stops the training; use `--opts MODEL.PRETRAIN_CKPT none` to train without one.
+- Checkpoints contain the model options, so `test.py` rebuilds the trained architecture by itself. Checkpoints from before this was introduced cannot be tested any more.
+- `test.py` writes `metrics_<manuscript>.json` next to the manuscript folders; `models/hybrid/aggregate_results.py` averages them.
 
 ## 📊 Supported Datasets
 

@@ -1,7 +1,7 @@
 #!/bin/bash -l
 #SBATCH --job-name=missformer_train_test
-#SBATCH --output=./All_Results_with_No_FocalLoss/missformer/UDIADS_BIB_FS/train_test_all_%j.out
-#SBATCH --error=./All_Results_with_No_FocalLoss/missformer/UDIADS_BIB_FS/train_test_all_%j.out
+#SBATCH --output=./Results/no_focal_loss/UDIADS_BIB_FS/train_test_all_%j.out
+#SBATCH --error=./Results/no_focal_loss/UDIADS_BIB_FS/train_test_all_%j.out
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
@@ -44,7 +44,7 @@ for MANUSCRIPT in "${MANUSCRIPTS[@]}"; do
         --max_epochs 300 \
         --base_lr 0.0002 \
         --patience 30 \
-        --output_dir "./All_Results_with_No_FocalLoss/missformer/UDIADS_BIB_FS/udiadsbib_patch224_missformer_${MANUSCRIPT}"
+        --output_dir "./Results/no_focal_loss/UDIADS_BIB_FS/udiadsbib_patch224_missformer_${MANUSCRIPT}"
 
     echo "=== Testing $MANUSCRIPT ==="
     python3 test.py \
@@ -54,5 +54,5 @@ for MANUSCRIPT in "${MANUSCRIPTS[@]}"; do
         --manuscript ${MANUSCRIPT} \
         --use_patched_data \
         --is_savenii \
-        --output_dir "./All_Results_with_No_FocalLoss/missformer/UDIADS_BIB_FS/udiadsbib_patch224_missformer_${MANUSCRIPT}"
+        --output_dir "./Results/no_focal_loss/UDIADS_BIB_FS/udiadsbib_patch224_missformer_${MANUSCRIPT}"
 done

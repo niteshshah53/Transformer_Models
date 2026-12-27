@@ -1,7 +1,7 @@
 #!/bin/bash -l
 #SBATCH --job-name=missformer_train_test
-#SBATCH --output=./All_Results_with_No_FocalLoss/missformer/DIVAHISDB/train_test_all_%j.out
-#SBATCH --error=./All_Results_with_No_FocalLoss/missformer/DIVAHISDB/train_test_all_%j.out
+#SBATCH --output=./Results/no_focal_loss/DIVAHISDB/train_test_all_%j.out
+#SBATCH --error=./Results/no_focal_loss/DIVAHISDB/train_test_all_%j.out
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
@@ -43,5 +43,5 @@ for MANUSCRIPT in "${MANUSCRIPTS[@]}"; do
         --use_patched_data \
         --num_classes 4 \
         --is_savenii \
-        --output_dir "./All_Results_with_No_FocalLoss/missformer/DIVAHISDB/divahisdb_patch224_missformer_${MANUSCRIPT}"
+        --output_dir "./Results/no_focal_loss/DIVAHISDB/divahisdb_patch224_missformer_${MANUSCRIPT}"
 done

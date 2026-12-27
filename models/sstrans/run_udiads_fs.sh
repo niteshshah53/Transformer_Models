@@ -1,7 +1,7 @@
 #!/bin/bash -l
 #SBATCH --job-name=sstrans_train_test
-#SBATCH --output=./All_Results_with_No_FocalLoss/sstrans/UDIADS_BIB_FS/train_test_all_%j.out
-#SBATCH --error=./All_Results_with_No_FocalLoss/sstrans/UDIADS_BIB_FS/train_test_all_%j.out
+#SBATCH --output=./Results/no_focal_loss/UDIADS_BIB_FS/train_test_all_%j.out
+#SBATCH --error=./Results/no_focal_loss/UDIADS_BIB_FS/train_test_all_%j.out
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
@@ -19,7 +19,7 @@ module load cuda/11.8
 module load cudnn
 
 # Create output directory
-mkdir -p ./All_Results_with_No_FocalLoss/sstrans/UDIADS_BIB_FS
+mkdir -p ./Results/no_focal_loss/UDIADS_BIB_FS
 
 # Training configuration for SSTrans:
 # - model: sstrans (requires config file)
@@ -52,7 +52,7 @@ for MANUSCRIPT in "${MANUSCRIPTS[@]}"; do
         --batch_size 32 \
         --max_epochs 300 \
         --base_lr 0.0001 \
-        --output_dir "./All_Results_with_No_FocalLoss/sstrans/UDIADS_BIB_FS/udiadsbib_patch224_sstrans_${MANUSCRIPT}"
+        --output_dir "./Results/no_focal_loss/UDIADS_BIB_FS/udiadsbib_patch224_sstrans_${MANUSCRIPT}"
 
     echo ""
     echo "========================================"
@@ -61,7 +61,7 @@ for MANUSCRIPT in "${MANUSCRIPTS[@]}"; do
     
     python3 test.py \
         --cfg "../../common/configs/swin_tiny_patch4_window7_224_lite.yaml" \
-        --output_dir "./All_Results_with_No_FocalLoss/sstrans/UDIADS_BIB_FS/udiadsbib_patch224_sstrans_${MANUSCRIPT}" \
+        --output_dir "./Results/no_focal_loss/UDIADS_BIB_FS/udiadsbib_patch224_sstrans_${MANUSCRIPT}" \
         --dataset UDIADS_BIB \
         --manuscript ${MANUSCRIPT} \
         --udiadsbib_root "../../U-DIADS-Bib-FS_patched" \
