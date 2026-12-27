@@ -343,7 +343,7 @@ def save_best_model(model, epoch, val_loss, best_val_loss, snapshot_path):
         # Save best model
         best_model_path = os.path.join(snapshot_path, 'best_model_latest.pth')
         torch.save(model.state_dict(), best_model_path)
-        print(f"    ✓ New best model saved! Validation loss: {val_loss:.4f}")
+        print(f"    [+] New best model saved! Validation loss: {val_loss:.4f}")
     else:
         print(f"    No improvement (current: {val_loss:.4f}, best: {best_val_loss:.4f})")
     
@@ -450,7 +450,7 @@ def trainer_missformer(args, model, snapshot_path, train_dataset=None, val_datas
         # Early stopping logic
         if improvement_made:
             epochs_without_improvement = 0
-            print(f"    ✓ Improvement detected! Resetting patience counter.")
+            print(f"    [+] Improvement detected! Resetting patience counter.")
         else:
             epochs_without_improvement += 1
             print(f"    ⚠ No improvement for {epochs_without_improvement} epochs (patience: {patience}, remaining: {patience - epochs_without_improvement})")
