@@ -79,6 +79,9 @@ Examples:
                        help='Save prediction results during inference')
     parser.add_argument('--test_save_dir', type=str, default='../predictions',
                        help='Directory to save prediction results')
+    parser.add_argument('--no_normalize', action='store_true', default=False,
+                       help='Skip the ImageNet normalization. Only for DivaHisDB checkpoints trained before '
+                            'the training images were normalized')
     parser.add_argument('--use_tta', action='store_true', default=False,
                        help='Enable test-time augmentation (TTA) for improved accuracy (slower inference)')
     parser.add_argument('--multiscale', action='store_true', default=False,
@@ -600,7 +603,7 @@ def predict_patch_with_tta_and_multiscale(patch_tensor, model, scales=[0.75, 1.0
     return averaged_probs.transpose(1, 2, 0)  # Convert from (C, H, W) to (H, W, C)
 
 
-def stitch_patches(patches, patch_positions, max_x, max_y, patches_per_row, patch_size, model, num_classes, use_tta=False, use_multiscale=False, batch_size=24):
+def stitch_patches(patches, patch_positions, max_x, max_y, patches_per_row, patch_size, model, num_classes, use_tta=False, use_multiscale=False, batch_size=24, normalize=True):
     """Stitch together patch predictions by accumulating probabilities (not class indices) for correct overlap handling with batch processing."""
     import torchvision.transforms.functional as TF
     
@@ -630,14 +633,14 @@ def stitch_patches(patches, patch_positions, max_x, max_y, patches_per_row, patc
         for patch_path, x, y in batch_patches:
             patch = Image.open(patch_path).convert("RGB")
             patch_tensor = TF.to_tensor(patch)
-            # Apply ImageNet normalization for SwinUnet model (same as training dataset)
-            # Note: test.py loads patches directly (not through dataset), so normalization must be applied here
-            # to match the normalized data the model was trained on
-            patch_tensor = TF.normalize(
-                patch_tensor,
-                mean=[0.485, 0.456, 0.406],  # ImageNet mean
-                std=[0.229, 0.224, 0.225]     # ImageNet std
-            )
+            # ImageNet normalization, same as in the training datasets. test.py loads the patches
+            # directly (not through a dataset), so it must be applied here.
+            if normalize:
+                patch_tensor = TF.normalize(
+                    patch_tensor,
+                    mean=[0.485, 0.456, 0.406],  # ImageNet mean
+                    std=[0.229, 0.224, 0.225]     # ImageNet std
+                )
             batch_tensors.append(patch_tensor)
             batch_positions.append((x, y))
         
@@ -847,7 +850,7 @@ def inference(args, model, test_save_path=None):
         pred_full = stitch_patches(
             patches, patch_positions, max_x, max_y, 
             patches_per_row, patch_size, model, n_classes, 
-            use_tta=args.use_tta, use_multiscale=args.multiscale,
+            use_tta=args.use_tta, use_multiscale=args.multiscale, normalize=not args.no_normalize,
             batch_size=args.batch_size
         )
         

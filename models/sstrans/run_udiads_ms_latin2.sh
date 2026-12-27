@@ -1,7 +1,7 @@
 #!/bin/bash -l
 #SBATCH --job-name=sstrans_latin2
-#SBATCH --output=./Results/no_focal_loss/UDIADS_BIB_MS/latin2_%j.out
-#SBATCH --error=./Results/no_focal_loss/UDIADS_BIB_MS/latin2_%j.out
+#SBATCH --output=./Results/UDIADS_BIB_MS/latin2_%j.out
+#SBATCH --error=./Results/UDIADS_BIB_MS/latin2_%j.out
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
@@ -19,7 +19,7 @@ module load cuda/11.8
 module load cudnn
 
 # Create output directory
-mkdir -p ./Results/no_focal_loss/UDIADS_BIB_MS
+mkdir -p ./Results/UDIADS_BIB_MS
 
 conda activate pytorch2.6-py3.12
 
@@ -46,7 +46,7 @@ python3 train.py \
     --batch_size 8 \
     --max_epochs 300 \
     --base_lr 0.00003 \
-    --output_dir "./Results/no_focal_loss/UDIADS_BIB_MS/udiadsbib_patch224_sstrans_${MANUSCRIPT}" \
+    --output_dir "./Results/UDIADS_BIB_MS/udiadsbib_patch224_sstrans_${MANUSCRIPT}" \
     2>&1 | tee "training_sstrans_${MANUSCRIPT}_${TIMESTAMP}.txt"
 
 echo ""
@@ -59,7 +59,7 @@ TIMESTAMP=$(date '+%Y-%m-%d_%H-%M')
 
 python3 test.py \
     --cfg "../../common/configs/swin_tiny_patch4_window7_224_lite.yaml" \
-    --output_dir "./Results/no_focal_loss/UDIADS_BIB_MS/udiadsbib_patch224_sstrans_${MANUSCRIPT}" \
+    --output_dir "./Results/UDIADS_BIB_MS/udiadsbib_patch224_sstrans_${MANUSCRIPT}" \
     --dataset UDIADS_BIB \
     --manuscript ${MANUSCRIPT} \
     --udiadsbib_root "../../U-DIADS-Bib-MS_patched" \

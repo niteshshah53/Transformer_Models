@@ -44,6 +44,7 @@ for MANUSCRIPT in "${MANUSCRIPTS[@]}"; do
         --batch_size 32 \
         --max_epochs 300 \
         --base_lr 0.0002 \
+        --no_focal_loss \
         --patience 30 \
         --output_dir "./Results/no_focal_loss/UDIADS_BIB_MS/${MANUSCRIPT}"
 

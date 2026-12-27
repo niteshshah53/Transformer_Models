@@ -33,13 +33,17 @@ old=All_Results_with_No_FocalLoss
 # run.bat of swinunet spelled this folder without the second underscore
 move_contents "models/swinunet/$old/swinunet/UDIADSBIB_MS" models/swinunet/Results/no_focal_loss/UDIADS_BIB_MS
 for model in swinunet missformer sstrans; do
-    move_contents "models/$model/$old/$model" "models/$model/Results/no_focal_loss"
-    move_contents "$old/$model" "models/$model/Results/no_focal_loss"
+    dst=models/$model/Results/no_focal_loss
+    # the SSTrans trainer always uses focal loss, only the folder name said otherwise
+    [ $model = sstrans ] && dst=models/$model/Results
+    move_contents "models/$model/$old/$model" "$dst"
+    move_contents "$old/$model" "$dst"
     rmdir "models/$model/$old" 2>/dev/null || true
 done
 rmdir "$old" 2>/dev/null || true
+move_contents models/sstrans/Results/no_focal_loss models/sstrans/Results
 move_contents models/missformer/outputs models/missformer/Results/predictions
 
 mkdir -p models/swinunet/Results/{diva,udiadsbib,udiadsbib_fs,a2} \
          models/swinunet/Results/no_focal_loss/UDIADS_BIB_MS/Syr341 \
-         models/{missformer,sstrans}/Results/no_focal_loss/{UDIADS_BIB_MS,UDIADS_BIB_FS,DIVAHISDB}
+         models/{missformer/Results/no_focal_loss,sstrans/Results}/{UDIADS_BIB_MS,UDIADS_BIB_FS,DIVAHISDB}

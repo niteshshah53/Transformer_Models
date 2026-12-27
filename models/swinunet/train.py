@@ -253,6 +253,10 @@ def parse_arguments():
     parser.add_argument('--use_balanced_sampler', action='store_true', default=False,
                        help='Use balanced sampler to oversample rare classes (helps with class imbalance)')
     
+    # Loss configuration
+    parser.add_argument('--no_focal_loss', action='store_true', default=False,
+                       help='Train with 0.4*CE + 0.6*Dice instead of 0.2*CE + 0.4*Focal + 0.4*Dice')
+    
     # Data augmentation configuration
     parser.add_argument('--use_class_aware_aug', action='store_true', default=False,
                        help='Use class-aware augmentation (stronger augmentation for rare classes like Title, Paratext, Decoration)')

@@ -1,7 +1,7 @@
 #!/bin/bash -l
 #SBATCH --job-name=sstrans
-#SBATCH --output=./Results/no_focal_loss/UDIADS_BIB_MS/train_test_all_%j.out
-#SBATCH --error=./Results/no_focal_loss/UDIADS_BIB_MS/train_test_all_%j.out
+#SBATCH --output=./Results/UDIADS_BIB_MS/train_test_all_%j.out
+#SBATCH --error=./Results/UDIADS_BIB_MS/train_test_all_%j.out
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
@@ -43,5 +43,5 @@ for MANUSCRIPT in "${MANUSCRIPTS[@]}"; do
         --manuscript ${MANUSCRIPT} \
         --use_patched_data \
         --is_savenii \
-        --output_dir "./Results/no_focal_loss/UDIADS_BIB_MS/udiadsbib_patch224_sstrans_${MANUSCRIPT}"
+        --output_dir "./Results/UDIADS_BIB_MS/udiadsbib_patch224_sstrans_${MANUSCRIPT}"
 done

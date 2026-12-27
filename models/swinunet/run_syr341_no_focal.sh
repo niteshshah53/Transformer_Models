@@ -33,6 +33,7 @@ python3 train.py \
     --cfg "../../common/configs/swin_tiny_patch4_window7_224_lite.yaml" \
     --num_classes 5 \
     --base_lr 0.0002 \
+    --no_focal_loss \
     --batch_size 32 \
     --max_epochs 300 \
     --patience 30 \

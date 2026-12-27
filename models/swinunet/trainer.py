@@ -500,9 +500,14 @@ def create_optimizer_and_scheduler(model, learning_rate, args=None, train_loader
     return optimizer, scheduler, scheduler_type
 
 
+# Weights of the CE, focal and Dice loss
+LOSS_WEIGHTS = (0.20, 0.40, 0.40)  # balanced for better training stability
+LOSS_WEIGHTS_NO_FOCAL = (0.40, 0.0, 0.60)  # --no_focal_loss, same as MissFormer
+
+
 def run_training_epoch(model, train_loader, ce_loss, focal_loss, dice_loss, optimizer, 
                        scheduler=None, scheduler_type='ReduceLROnPlateau',
-                       use_amp=False, scaler=None, class_weights=None):
+                       use_amp=False, scaler=None, class_weights=None, loss_weights=LOSS_WEIGHTS):
     """
     Run one training epoch with AMP support and NaN/Inf detection.
     
@@ -518,10 +523,12 @@ def run_training_epoch(model, train_loader, ce_loss, focal_loss, dice_loss, opti
         use_amp: Whether to use automatic mixed precision (FP16) for faster training
         scaler: GradScaler instance for AMP (required if use_amp=True)
         class_weights: Class weights (kept for backward compatibility, not used)
+        loss_weights: Weights of the CE, focal and Dice loss
         
     Returns:
         float: Average training loss for this epoch
     """
+    w_ce, w_focal, w_dice = loss_weights
     import math
     
     model.train()
@@ -551,8 +558,8 @@ def run_training_epoch(model, train_loader, ce_loss, focal_loss, dice_loss, opti
                 loss_focal = focal_loss(predictions, labels)
                 loss_dice = dice_loss(predictions, labels, softmax=True)
                 
-                # Combined loss: 20% CE + 40% Focal + 40% Dice (balanced for better training stability)
-                loss = 0.20 * loss_ce + 0.40 * loss_focal + 0.40 * loss_dice
+                # Combined loss, see LOSS_WEIGHTS
+                loss = w_ce * loss_ce + w_focal * loss_focal + w_dice * loss_dice
         else:
             predictions = model(images)
             
@@ -561,8 +568,8 @@ def run_training_epoch(model, train_loader, ce_loss, focal_loss, dice_loss, opti
             loss_focal = focal_loss(predictions, labels)
             loss_dice = dice_loss(predictions, labels, softmax=True)
             
-            # Combined loss: 20% CE + 40% Focal + 40% Dice (balanced for better training stability)
-            loss = 0.20 * loss_ce + 0.40 * loss_focal + 0.40 * loss_dice
+            # Combined loss, see LOSS_WEIGHTS
+            loss = w_ce * loss_ce + w_focal * loss_focal + w_dice * loss_dice
         
         # Check for NaN/Inf loss (like hybrid/network models)
         if torch.isnan(loss) or torch.isinf(loss):
@@ -688,7 +695,8 @@ def compute_per_class_dice(predictions, labels, num_classes, smooth=1e-4):
     return dice_scores
 
 
-def validate_with_sliding_window(model, val_dataset, ce_loss, focal_loss, dice_loss, num_classes, patch_size=224, batch_size=8):
+def validate_with_sliding_window(model, val_dataset, ce_loss, focal_loss, dice_loss, num_classes, patch_size=224, batch_size=8,
+                                 loss_weights=LOSS_WEIGHTS):
     """
     Validate model using sliding window approach with per-class metrics.
     
@@ -699,10 +707,12 @@ def validate_with_sliding_window(model, val_dataset, ce_loss, focal_loss, dice_l
         num_classes: Number of segmentation classes
         patch_size (int): Size of patches for sliding window
         batch_size (int): Batch size for validation (default: 8 for efficiency)
+        loss_weights: Weights of the CE, focal and Dice loss
         
     Returns:
         tuple: (average_validation_loss, per_class_dice_scores)
     """
+    w_ce, w_focal, w_dice = loss_weights
     model.eval()
     total_loss = 0.0
     num_samples = 0
@@ -733,8 +743,8 @@ def validate_with_sliding_window(model, val_dataset, ce_loss, focal_loss, dice_l
             loss_focal = focal_loss(predictions, labels)
             loss_dice = dice_loss(predictions, labels, softmax=True)
             
-            # Combined loss: 20% CE + 40% Focal + 40% Dice (balanced for better training stability)
-            loss = 0.20 * loss_ce + 0.40 * loss_focal + 0.40 * loss_dice
+            # Combined loss, see LOSS_WEIGHTS
+            loss = w_ce * loss_ce + w_focal * loss_focal + w_dice * loss_dice
             
             # Compute per-class Dice scores for each sample in batch
             batch_size_actual = predictions.shape[0]
@@ -970,6 +980,7 @@ def trainer_synapse(args, model, snapshot_path, train_dataset=None, val_dataset=
     
     # Create loss functions, optimizer, and scheduler
     ce_loss, focal_loss, dice_loss = create_loss_functions(class_weights, args.num_classes)
+    loss_weights = LOSS_WEIGHTS_NO_FOCAL if getattr(args, 'no_focal_loss', False) else LOSS_WEIGHTS
     optimizer, scheduler, scheduler_type = create_optimizer_and_scheduler(
         model, args.base_lr, args, train_loader=train_loader
     )
@@ -1139,7 +1150,7 @@ def trainer_synapse(args, model, snapshot_path, train_dataset=None, val_dataset=
     print("="*80)
     print("STARTING TRAINING")
     print("="*80)
-    print(f"Loss: 0.20*CE + 0.40*Focal + 0.40*Dice")
+    print("Loss: {:.2f}*CE + {:.2f}*Focal + {:.2f}*Dice".format(*loss_weights))
     print(f"Early stopping: {patience} epochs patience")
     if scheduler_type != 'OneCycleLR' and warmup_epochs > 0:
         if start_epoch < warmup_epochs:
@@ -1161,7 +1172,7 @@ def trainer_synapse(args, model, snapshot_path, train_dataset=None, val_dataset=
             train_loss = run_training_epoch(
                 model, train_loader, ce_loss, focal_loss, dice_loss, 
                 optimizer, scheduler, scheduler_type=scheduler_type,
-                use_amp=use_amp, scaler=scaler
+                use_amp=use_amp, scaler=scaler, loss_weights=loss_weights
             )
             
             # Check for NaN/Inf in training loss
@@ -1197,7 +1208,8 @@ def trainer_synapse(args, model, snapshot_path, train_dataset=None, val_dataset=
             # Validation phase with per-class metrics (batched for efficiency)
             val_loss, per_class_dice = validate_with_sliding_window(
                 model, val_dataset, ce_loss, focal_loss, dice_loss, args.num_classes,
-                batch_size=args.batch_size  # Use same batch size as training for consistency
+                batch_size=args.batch_size,  # Use same batch size as training for consistency
+                loss_weights=loss_weights
             )
             
             # Check for NaN/Inf in validation loss

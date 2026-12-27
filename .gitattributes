@@ -1,0 +1,2 @@
+# Shell scripts with Windows line endings do not run on the cluster
+*.sh text eol=lf

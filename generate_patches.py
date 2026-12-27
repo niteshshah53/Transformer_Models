@@ -14,8 +14,9 @@ import numpy as np
 # Configuration
 target_size = 96  # Stride for overlapping patches (50% overlap)
 interval = 192  # Patch size (192x192) - interval = target_size * 2 for 50% overlap
-source_root = '/home/hpc/iwi5/iwi5250h/Transformer_Models/U-DIADS-Bib-MS'
-output_root = '/home/hpc/iwi5/iwi5250h/Transformer_Models/U-DIADS-Bib-MS_patched_192'
+repo_root = os.path.dirname(os.path.abspath(__file__))
+source_root = os.path.join(repo_root, 'U-DIADS-Bib-MS')
+output_root = os.path.join(repo_root, 'U-DIADS-Bib-MS_patched_192')
 
 # Manuscripts to process
 manuscripts = ['Latin2', 'Latin14396', 'Latin16746', 'Syr341']

@@ -108,8 +108,8 @@ Scripts named `run_*` train and test, scripts named `test_*` only test:
 | | `run_udiads_ms_latin2.sh`, `test_udiads_ms_latin2.sh` | U-DIADS-Bib MS | Latin2 only |
 | swinunet | `run_udiads_ms.sh` | U-DIADS-Bib MS | Swin-Tiny |
 | | `run_udiads_ms_simmim.sh` | U-DIADS-Bib MS | SimMIM Swin-Base config |
-| | `run_udiads_ms_no_focal.sh` | U-DIADS-Bib MS | Swin-Tiny, `Results/no_focal_loss/` |
-| | `run_syr341_no_focal.sh` | U-DIADS-Bib MS | Syr341 only, Swin-Tiny, `Results/no_focal_loss/` |
+| | `run_udiads_ms_no_focal.sh` | U-DIADS-Bib MS | Swin-Tiny, CE + Dice loss (`--no_focal_loss`), `Results/no_focal_loss/` |
+| | `run_syr341_no_focal.sh` | U-DIADS-Bib MS | Syr341 only, Swin-Tiny, CE + Dice loss (`--no_focal_loss`), `Results/no_focal_loss/` |
 | | `run_udiads_fs.sh` | U-DIADS-Bib FS | Swin-Tiny |
 | | `run_divahisdb.sh` | DivaHisDB | Swin-Tiny |
 | | `test_divahisdb_simmim.sh` | DivaHisDB | CB55, SimMIM Swin-Base config |
@@ -122,6 +122,7 @@ SLURM does not create the folder in `#SBATCH --output`. Run `bash docs/move_old_
 
 ### Notes on both hybrid models
 
+- The hybrid results above were measured with the previous implementation (commit `1d76ce6`). The models have been revised since, so retraining gives different numbers.
 - Training and testing share `common/utils/segmentation_training.py`, `segmentation_testing.py` and `pretrained.py`.
 - `MODEL.PRETRAIN_CKPT` accepts SimMIM and Swin checkpoints, SwinUnet checkpoints, and hybrid checkpoints trained on another dataset. Embedding size and depths of the Hybrid-1 decoder are read from the file. A missing or incompatible file stops the training; use `--opts MODEL.PRETRAIN_CKPT none` to train without one.
 - Checkpoints contain the model options, so `test.py` rebuilds the trained architecture by itself. Checkpoints from before this was introduced cannot be tested any more.

@@ -82,7 +82,7 @@ def identity_transform(img, mask):
 
 
 # Models whose test scripts normalise the input with the ImageNet statistics
-IMAGENET_NORMALIZED_MODELS = ('network', 'hybrid2')
+IMAGENET_NORMALIZED_MODELS = ('network', 'hybrid2', 'swinunet')
 
 
 class DivaHisDBDataset(Dataset):

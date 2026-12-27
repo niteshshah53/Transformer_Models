@@ -13,3 +13,7 @@ timm
 einops
 typing_extensions
 pydensecrf2
+yacs
+PyYAML
+Pillow
+matplotlib
