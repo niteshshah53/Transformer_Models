@@ -35,98 +35,30 @@ except ImportError:
 
 
 def get_model(args, config):
-    """
-    Create and initialize the CNN-Transformer model.
-    
-    All architecture flags are independent and can be combined freely.
-    Now supports config file for DECODER_DEPTHS and encoder parameters.
-    
-    Args:
-        args: Command line arguments containing model type and parameters
-        config: Configuration object with model settings (optional, used for DECODER_DEPTHS and encoder params)
-        
-    Returns:
-        torch.nn.Module: Initialized CNN-Transformer model ready for training
-    """
-    print("Loading CNN-Transformer model...")
-    from vision_transformer_cnn import CNNTransformerUnet as ViT_seg
-    
-    # Get decoder depths from config if available, otherwise use default
-    if config is not None and hasattr(config.MODEL, 'SWIN') and hasattr(config.MODEL.SWIN, 'DECODER_DEPTHS'):
-        decoder_depths = config.MODEL.SWIN.DECODER_DEPTHS
-        print(f"Using DECODER_DEPTHS from config: {decoder_depths}")
-    else:
-        decoder_depths = [2, 2, 2, 2]  # Default
-        print(f"Using default DECODER_DEPTHS: {decoder_depths}")
-    
-    # Get encoder type from config if available, otherwise from args
-    if config is not None and hasattr(config.MODEL, 'ENCODER') and hasattr(config.MODEL.ENCODER, 'TYPE'):
-        encoder_type = config.MODEL.ENCODER.TYPE
-        print(f"Using encoder type from config: {encoder_type}")
-    else:
-        encoder_type = getattr(args, 'encoder_type', 'efficientnet')  # 'efficientnet' or 'resnet50'
-    
-    # Get all model configuration from args (all flags are independent)
-    use_bottleneck = getattr(args, 'bottleneck', True)
-    adapter_mode = getattr(args, 'adapter_mode', 'streaming')
-    fusion_method = getattr(args, 'fusion_method', 'simple')
-    use_deep_supervision = getattr(args, 'deep_supervision', False)
-    use_multiscale_agg = getattr(args, 'use_multiscale_agg', False)
-    use_groupnorm = getattr(args, 'use_groupnorm', True)
-    use_se_msfe = getattr(args, 'use_se_msfe', False)
-    use_msfa_mct_bottleneck = getattr(args, 'use_msfa_mct_bottleneck', False)
-    
-    # Print configuration
-    print("=" * 80)
-    print("🚀 Loading CNN-Transformer Model")
-    print("=" * 80)
-    print("Model Configuration:")
-    if encoder_type == 'resnet50':
-        print("  ✓ ResNet-50 Encoder (official)")
-    else:
-        print("  ✓ EfficientNet-B4 Encoder")
-        if use_se_msfe:
-            print("    - SE-MSFE: Enabled (replaces MBConv conv operations)")
-    print(f"  ✓ Bottleneck: {'Enabled' if use_bottleneck else 'Disabled'}")
-    if use_bottleneck:
-        if use_msfa_mct_bottleneck:
-            print("    - Type: MSFA + MCT Hybrid (from MSAGHNet)")
-        else:
-            print("    - Type: 2 Swin Transformer blocks")
-    print("  ✓ Swin Transformer Decoder")
-    print(f"    - Decoder Depths: {decoder_depths}")
-    print(f"  ✓ Fusion Method: {fusion_method}")
-    print(f"  ✓ Adapter Mode: {adapter_mode}")
-    print(f"  ✓ Deep Supervision: {'Enabled' if use_deep_supervision else 'Disabled'}")
-    print(f"  ✓ Multi-Scale Aggregation: {'Enabled' if use_multiscale_agg else 'Disabled'}")
-    print(f"  ✓ Normalization: {'GroupNorm' if use_groupnorm else 'LayerNorm'}")
-    print("=" * 80)
-    
-    # Create model with all flags (all independent and compatible)
-    model = ViT_seg(
-        config,  # Pass config for decoder_depths
-        img_size=args.img_size, 
+    """Create Hybrid-1 from the architecture flags and the config file, with pretrained weights."""
+    from vision_transformer_cnn import CNNTransformerUnet
+
+    # An explicit --encoder_type wins over MODEL.ENCODER.TYPE
+    encoder_type = args.encoder_type or (config.MODEL.ENCODER.TYPE if config is not None else 'efficientnet')
+    if args.freeze_epochs > 0 and not args.freeze_encoder:
+        raise ValueError("--freeze_epochs needs --freeze_encoder")
+
+    model = CNNTransformerUnet(
+        config,
+        img_size=args.img_size,
         num_classes=args.num_classes,
-        use_deep_supervision=use_deep_supervision,
-        fusion_method=fusion_method,
-        use_bottleneck=use_bottleneck,
-        adapter_mode=adapter_mode,
-        use_multiscale_agg=use_multiscale_agg,
-        use_groupnorm=use_groupnorm,
+        use_deep_supervision=args.deep_supervision,
+        fusion_method=args.fusion_method,
+        use_bottleneck=args.bottleneck,
+        adapter_mode=args.adapter_mode,
+        use_multiscale_agg=args.use_multiscale_agg,
+        use_groupnorm=args.use_groupnorm,
         encoder_type=encoder_type,
-        use_se_msfe=use_se_msfe,
-        use_msfa_mct_bottleneck=use_msfa_mct_bottleneck,
-        decoder_depths=decoder_depths  # Pass decoder depths from config
+        use_se_msfe=args.use_se_msfe,
+        use_msfa_mct_bottleneck=args.use_msfa_mct_bottleneck,
+        use_detail_branch=args.use_detail_branch,
     )
-    
-    # Move to GPU if available
-    if torch.cuda.is_available():
-        model = model.cuda()
-        print("Model moved to CUDA")
-    else:
-        print("CUDA not available, using CPU")
-    
-    model.load_from(config)
+    model.load_pretrained_decoder()
     return model
 
 
@@ -197,15 +129,10 @@ def setup_datasets(args):
         print("Setting up DivaHisDB dataset...")
         args.num_classes = 4
         
-        # DivaHisDB: Disable all augmentation for network model (like SwinUnet) to prevent gradient explosions
-        # SwinUnet uses NO augmentation (identity_transform) and achieves <0.1% skipped batches
-        # Even simple transforms (flips + 90° rotations) cause 50-65% skipped batches for network model
-        # The network model architecture is more sensitive to augmentation than SwinUnet
-        use_class_aware_aug = False  # Force disabled for network model on DivaHisDB
-        print("✓ Using NO augmentation (identity transform, like SwinUnet)")
-        print("  Network model is sensitive to augmentation - even simple transforms cause gradient explosions")
-        print("  Class imbalance handled by: Balanced Sampler + CB Loss + Focal Loss")
-        
+        # No augmentation for DivaHisDB, as for SwinUnet
+        if args.use_class_aware_aug:
+            print("Note: --use_class_aware_aug has no effect on DivaHisDB, its loader does not augment")
+
         # Handle patched data path: add _patched suffix if use_patched_data=True and path doesn't already have it
         root_dir = args.divahisdb_root
         if args.use_patched_data and not root_dir.endswith('_patched'):
@@ -223,7 +150,6 @@ def setup_datasets(args):
             use_patched_data=args.use_patched_data,
             manuscript=args.manuscript,
             model_type='network',  # Network model (previously called 'hybrid1')
-            use_class_aware_aug=use_class_aware_aug
         )
         
         val_dataset = DivaHisDBDataset(
@@ -233,7 +159,6 @@ def setup_datasets(args):
             use_patched_data=args.use_patched_data,
             manuscript=args.manuscript,
             model_type='network',  # Network model (previously called 'hybrid1')
-            use_class_aware_aug=False  # Never use augmentation for validation
         )
         
     else:
@@ -316,6 +241,8 @@ def parse_arguments():
                        help='Learning rate scheduler type')
     parser.add_argument('--warmup_epochs', type=int, default=10,
                        help='Number of warmup epochs for learning rate scheduler (critical for transformer training stability)')
+    parser.add_argument('--selection_metric', type=str, default='miou', choices=['miou', 'f1', 'loss'],
+                       help='Validation score that decides which model is kept (default: miou)')
     parser.add_argument('--val_interval', type=int, default=1,
                        help='Validation interval in epochs (default: 1 = every epoch, set to 5 to validate every 5 epochs for faster training)')
     parser.add_argument('--use_amp', action='store_true', default=True,
@@ -338,7 +265,7 @@ def parse_arguments():
                        help='Enable deep supervision with 3 auxiliary outputs')
     parser.add_argument('--fusion_method', type=str, default='simple',
                        choices=['simple', 'fourier', 'smart', 'gcff'],
-                       help='Feature fusion method: simple (concat), fourier (FFT-based), smart (attention-based smart skip connections), gcff (Global Context Feature Fusion from MSAGHNet)')
+                       help='Feature fusion method: simple (concat), fourier (FFT-based), smart (cross-attention, encoder tokens query the decoder), gcff (Global Context Feature Fusion from MSAGHNet)')
     parser.add_argument('--use_multiscale_agg', action='store_true', default=False,
                        help='Enable multi-scale aggregation in bottleneck')
     parser.add_argument('--use_groupnorm', action='store_true', default=True,
@@ -346,18 +273,21 @@ def parse_arguments():
     parser.add_argument('--no_groupnorm', dest='use_groupnorm', action='store_false',
                        help='Disable GroupNorm (use LayerNorm instead)')
     parser.add_argument('--use_se_msfe', action='store_true', default=False,
-                       help='Use SE-MSFE (Squeeze-and-Excitation Multi-Scale Feature Extraction) to replace MBConv conv operations in encoder (default: False)')
+                       help='Use SE-MSFE (Squeeze-and-Excitation Multi-Scale Feature Extraction) in place of the depthwise convolutions of the first EfficientNet stage (default: False)')
     parser.add_argument('--use_msfa_mct_bottleneck', action='store_true', default=False,
                        help='Use MSFA + MCT Hybrid Bottleneck (from MSAGHNet) instead of 2 Swin Transformer blocks (default: False)')
     
+    parser.add_argument('--use_detail_branch', action='store_true', default=False,
+                       help='Fuse the H/2 encoder feature into the segmentation head to recover thin strokes (default: False)')
+    
     # Encoder type configuration
-    parser.add_argument('--encoder_type', type=str, default='efficientnet',
+    parser.add_argument('--encoder_type', type=str, default=None,
                        choices=['efficientnet', 'resnet50'],
-                       help='Encoder type: efficientnet (EfficientNet-B4) or resnet50 (ResNet-50) (default: efficientnet)')
+                       help='Encoder type: efficientnet (EfficientNet-B4) or resnet50 (ResNet-50) (default: MODEL.ENCODER.TYPE of the config, else efficientnet)')
     
     # Freezing configuration
     parser.add_argument('--freeze_encoder', action='store_true', default=False,
-                       help='Freeze encoder during training (train decoder only)')
+                       help='Freeze the pretrained encoder; adapters and decoder are trained')
     parser.add_argument('--freeze_epochs', type=int, default=0,
                        help='Number of epochs to freeze encoder (0 = freeze for entire training)')
     
@@ -380,9 +310,9 @@ def parse_arguments():
     
     # Loss function configuration
     parser.add_argument('--use_cb_loss', action='store_true', default=False,
-                       help='Use Class-Balanced Loss instead of standard CE (best for extreme imbalance >100:1)')
+                       help='Use Class-Balanced Loss (effective-number class weights) instead of CE with 1/sqrt(frequency) weights')
     parser.add_argument('--cb_beta', type=float, default=0.9999,
-                       help='Beta hyperparameter for Class-Balanced Loss (default: 0.9999 for extreme imbalance)')
+                       help='Beta of the effective number of samples, counted in training patches (only with --use_cb_loss)')
     parser.add_argument('--focal_gamma', type=float, default=3.0,
                        help='Focal loss gamma parameter (default: 3.0 for extreme imbalance with CB Loss, 4.0 for standalone use, 2.0 for moderate imbalance)')
     

@@ -10,6 +10,7 @@ Usage:
 """
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -31,14 +32,14 @@ def parse_log_file(log_path):
     
     metrics = {}
     
-    with open(log_path, 'r') as f:
+    with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
         content = f.read()
     
     # Look for mean metrics section
     # Format: "Mean Precision: 0.xxxx"
     precision_match = re.search(r'Mean Precision:\s+([\d.]+)', content)
     recall_match = re.search(r'Mean Recall:\s+([\d.]+)', content)
-    f1_match = re.search(r'Mean F1:\s+([\d.]+)', content)
+    f1_match = re.search(r'Mean F1(?:-Score)?:\s+([\d.]+)', content)
     iou_match = re.search(r'Mean IoU:\s+([\d.]+)', content)
     
     if precision_match and recall_match and f1_match and iou_match:
@@ -49,6 +50,26 @@ def parse_log_file(log_path):
         return metrics
     
     return None
+
+
+def parse_metrics_json(metrics_path):
+    """Read the per-manuscript metrics written by test.py."""
+    if not os.path.exists(metrics_path):
+        return None
+
+    with open(metrics_path, 'r') as metrics_file:
+        data = json.load(metrics_file)
+
+    required = ('mean_precision', 'mean_recall', 'mean_f1', 'mean_iou')
+    if not all(key in data for key in required):
+        return None
+
+    return {
+        'precision': float(data['mean_precision']),
+        'recall': float(data['mean_recall']),
+        'f1': float(data['mean_f1']),
+        'iou': float(data['mean_iou']),
+    }
 
 
 def find_latest_output_file(manuscript_dir):
@@ -85,16 +106,8 @@ def find_log_file(manuscript_dir):
     Returns:
         str: Path to log file or None
     """
-    # Check for test_log directory
-    test_log_dir = Path(manuscript_dir).parent.parent / 'test_log'
-    
-    if test_log_dir.exists():
-        log_files = list(test_log_dir.glob('test_log_*/*.txt'))
-        if log_files:
-            latest_log = max(log_files, key=lambda p: p.stat().st_mtime)
-            return str(latest_log)
-    
-    # Check for log files in manuscript directory
+    # Only logs in the manuscript's own folder. The shared test_log folder of the
+    # other models does not say which manuscript a log belongs to.
     log_files = list(Path(manuscript_dir).glob('*.txt'))
     if log_files:
         latest_log = max(log_files, key=lambda p: p.stat().st_mtime)
@@ -129,9 +142,15 @@ def aggregate_metrics(results_dir, manuscripts):
         
         # Try to find metrics in multiple locations
         metrics = None
+
+        # test.py writes metrics_<manuscript>.json beside the manuscript folders.
+        metrics_json = os.path.join(results_dir, f"metrics_{manuscript}.json")
+        if os.path.exists(metrics_json):
+            print(f"  Found metrics file: {os.path.basename(metrics_json)}")
+            metrics = parse_metrics_json(metrics_json)
         
         # 1. Check for .out files
-        out_file = find_latest_output_file(manuscript_dir)
+        out_file = find_latest_output_file(manuscript_dir) if metrics is None else None
         if out_file:
             print(f"  Found output file: {os.path.basename(out_file)}")
             metrics = parse_log_file(out_file)

@@ -12,7 +12,6 @@ import warnings
 import numpy as np
 import torch
 import torch.backends.cudnn as cudnn
-import torch.nn.functional as F
 
 # Add common directory to path
 sys.path.append(os.path.join(os.path.dirname(__file__), '../../common'))
@@ -24,6 +23,15 @@ warnings.filterwarnings("ignore")
 # Import training modules
 from trainer import trainer_hybrid
 from configs.config import get_config
+from utils.pretrained import (
+    is_checkpoint_configured,
+    load_checkpoint_file,
+    load_matching_weights,
+    load_transfer_weights,
+    resolve_checkpoint_path,
+    swin_encoder_state,
+    swin_geometry,
+)
 
 # Import dataset classes
 from datasets.dataset_udiadsbib_2 import UDiadsBibDataset
@@ -35,251 +43,73 @@ except ImportError:
     DIVAHISDB_AVAILABLE = False
 
 
-def _is_simmim_config(config):
-    """
-    Check if the SimMIM config is being used.
+def load_pretrained_weights(model, config):
+    """Load MODEL.PRETRAIN_CKPT.
 
-    Args:
-        config: Configuration object
+    A Hybrid-2 checkpoint of the current version, trained on another dataset, is
+    continued as a whole. From any other checkpoint with a Swin encoder (SimMIM,
+    Swin, SwinUnet, older Hybrid-2) only the encoder is used.
 
-    Returns:
-        bool: True if SimMIM config is detected
+    A checkpoint that is configured but missing or incompatible is an error:
+    training would otherwise continue from random weights almost unnoticed.
     """
-    # Check config name
-    if hasattr(config.MODEL, 'NAME') and 'simmim' in str(config.MODEL.NAME).lower():
+    path = config.MODEL.PRETRAIN_CKPT
+    if not is_checkpoint_configured(path):
+        print("No pretrained checkpoint configured: the Swin encoder starts from random weights")
+        return False
+    config_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../common/configs')
+    path = resolve_checkpoint_path(path, config_dir)
+    checkpoint = load_checkpoint_file(path)
+    if 'encoder_embed_dim' in (checkpoint.get('model_config') or {}):
+        print(f"Trained Hybrid-2 to continue from: {path}")
+        load_transfer_weights(model, checkpoint['model_state'], 'Hybrid-2')
         return True
 
-    # Check pretrained checkpoint path
-    if hasattr(config.MODEL, 'PRETRAIN_CKPT') and config.MODEL.PRETRAIN_CKPT:
-        pretrained_path = str(config.MODEL.PRETRAIN_CKPT)
-        if 'simmim' in pretrained_path.lower():
-            return True
-
-    return False
-
-
-def _resize_relative_position_bias_table(table, old_window, new_window):
-    """
-    Interpolate relative position bias table from old_window to new_window.
-
-    Args:
-        table: Relative position bias table tensor with shape (old_size * old_size, num_heads)
-        old_window: Original window size (e.g., 6 for SimMIM)
-        new_window: Target window size (e.g., 7 for Swin encoder)
-
-    Returns:
-        Interpolated table with shape (new_size * new_size, num_heads)
-    """
-    old_size = 2 * old_window - 1
-    new_size = 2 * new_window - 1
-
-    # Reshape to (1, num_heads, old_size, old_size)
-    num_heads = table.shape[-1]
-    table = table.reshape(old_size, old_size, num_heads).permute(2, 0, 1).unsqueeze(0)
-
-    # Interpolate using bicubic interpolation
-    table = F.interpolate(table, size=(new_size, new_size), mode='bicubic', align_corners=False)
-
-    # Reshape back to (new_size * new_size, num_heads)
-    table = table.squeeze(0).permute(1, 2, 0).reshape(new_size * new_size, num_heads)
-
-    return table
-
-
-def load_pretrained_encoder_weights(model, config):
-    """
-    Load pretrained Swin encoder weights from config.
-    
-    Hybrid model always uses SwinUnet encoder, so it loads encoder weights from the config.
-    
-    Args:
-        model: Hybrid2 model
-        config: Configuration object with MODEL.PRETRAIN_CKPT path
-    """
-    pretrained_path = config.MODEL.PRETRAIN_CKPT
-    if pretrained_path is None:
-        print("  No pretrained checkpoint path in config, skipping weight loading")
-        return
-    
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    
-    # Check if path is relative and resolve it
-    if not os.path.isabs(pretrained_path):
-        # Resolve relative to config file location
-        config_file = getattr(config, '_config_file', None)
-        if config_file:
-            config_dir = os.path.dirname(os.path.abspath(config_file))
-            pretrained_path = os.path.join(config_dir, pretrained_path)
-        
-        # If still not found, try relative to common/configs
-        if not os.path.exists(pretrained_path):
-            base_dir = os.path.join(os.path.dirname(__file__), '../../')
-            pretrained_path = os.path.join(base_dir, config.MODEL.PRETRAIN_CKPT)
-    
-    if not os.path.exists(pretrained_path):
-        raise FileNotFoundError(f"Pretrained checkpoint not found: {pretrained_path}")
-    
-    print(f"  Loading pretrained encoder weights from: {pretrained_path}")
-    pretrained_dict = torch.load(pretrained_path, map_location=device)
-
-    # Handle different checkpoint formats
-    if "model" in pretrained_dict:
-        pretrained_dict = pretrained_dict['model']
-
-    # Handle SimMIM relative position bias interpolation (window_size 6 -> 7)
-    is_simmim = _is_simmim_config(config)
-    old_window_size = 6  # SimMIM pretraining uses window_size=6
-    new_window_size = getattr(config.MODEL.SWIN, 'WINDOW_SIZE', 7) if hasattr(config.MODEL, 'SWIN') else 7
-
-    if is_simmim and old_window_size != new_window_size:
-        interpolated_count = 0
-        old_size = (2 * old_window_size - 1) ** 2
-        for k in list(pretrained_dict.keys()):
-            if "relative_position_bias_table" in k:
-                tensor = pretrained_dict[k]
-                if tensor.shape[0] == old_size:
-                    pretrained_dict[k] = _resize_relative_position_bias_table(
-                        tensor, old_window_size, new_window_size
-                    )
-                    interpolated_count += 1
-        if interpolated_count > 0:
-            print(
-                f"  SimMIM config detected: interpolated {interpolated_count} "
-                f"relative position bias tables from window_size={old_window_size} "
-                f"to window_size={new_window_size} for encoder"
-            )
-
-    # Get encoder state dict
-    encoder_dict = model.encoder.state_dict()
-
-    # Filter pretrained dict to only include encoder weights
-    # Swin encoder keys typically start with: patch_embed, layers, norm
-    filtered_dict = {}
-    for k, v in pretrained_dict.items():
-        # Skip decoder/upsample layers (layers_up) - these are for SwinUnet decoder, not encoder
-        if "layers_up" in k or "output" in k or "decode_head" in k:
-            continue
-
-        # Map encoder layers
-        if k in encoder_dict:
-            if encoder_dict[k].shape == v.shape:
-                filtered_dict[k] = v
-        # Handle layers. prefix (Swin format)
-        elif "layers." in k:
-            # Keep as is for encoder
-            if k in encoder_dict and encoder_dict[k].shape == v.shape:
-                filtered_dict[k] = v
-
-    # Load filtered weights
-    msg = model.encoder.load_state_dict(filtered_dict, strict=False)
-    if msg.missing_keys:
-        print(f"  WARNING: Missing encoder keys: {len(msg.missing_keys)} (this is OK, decoder keys are expected)")
-    if msg.unexpected_keys:
-        print(f"  WARNING: Unexpected encoder keys: {len(msg.unexpected_keys)}")
-    if not msg.missing_keys and not msg.unexpected_keys:
-        print(f"  [OK] All encoder weights loaded successfully")
+    print(f"Swin weights for the encoder: {path}")
+    state = swin_encoder_state(checkpoint, path)
+    geometry = swin_geometry(state)
+    expected = {'embed_dim': config.MODEL.SWIN.EMBED_DIM, 'depths': list(config.MODEL.SWIN.DEPTHS),
+                'num_heads': list(config.MODEL.SWIN.NUM_HEADS)}
+    if geometry != expected:
+        print(f"WARNING: the checkpoint has {geometry}, but the config asks for {expected}")
+    load_matching_weights(model.encoder, state, 'Hybrid-2 encoder')
+    return True
 
 
 def get_model(args, config):
-    """
-    Create and initialize the Hybrid2 model.
-    
-    Hybrid model always uses SwinUnet encoder, so it uses config file for encoder parameters.
-    
-    Args:
-        args: Command line arguments containing model parameters
-        config: Configuration object with model settings (required for pretrained encoder weights)
-        
-    Returns:
-        torch.nn.Module: Initialized Hybrid2 model ready for training
-    """
-    use_baseline = getattr(args, 'use_baseline', False)
-    decoder_type = getattr(args, 'decoder', 'simple')
-    
-    # Simplified logic:
-    # - If --use_baseline is used without --decoder -> decoder='simple' (default)
-    # - If --use_baseline is used with --decoder -> use specified decoder
-    # - If --decoder is used without --use_baseline -> error (caught in validate_arguments)
-    if use_baseline:
-        # use_baseline is set, use specified decoder (or 'simple' if not specified)
-        decoder_type = decoder_type  # Already set from args
-    else:
-        # No use_baseline flag -> error (should be caught in validate, but handle gracefully)
-        print("ERROR: --use_baseline flag is required")
-        print("Usage: --use_baseline [--decoder simple|EfficientNet-B4|ResNet50]")
-        raise ValueError("--use_baseline flag is required")
-    
-    # Handle batch norm flag (if use_batchnorm is set, disable groupnorm)
-    use_groupnorm_value = getattr(args, 'use_groupnorm', True)
-    if getattr(args, 'use_batchnorm', False):
-        use_groupnorm_value = False
-    
-    # Extract encoder parameters from config (Hybrid model uses SwinUnet encoder)
-    if config is not None:
-        embed_dim = config.MODEL.SWIN.EMBED_DIM if hasattr(config.MODEL, 'SWIN') and hasattr(config.MODEL.SWIN, 'EMBED_DIM') else 96
-        depths = config.MODEL.SWIN.DEPTHS if hasattr(config.MODEL, 'SWIN') and hasattr(config.MODEL.SWIN, 'DEPTHS') else [2, 2, 2, 2]
-        num_heads = config.MODEL.SWIN.NUM_HEADS if hasattr(config.MODEL, 'SWIN') and hasattr(config.MODEL.SWIN, 'NUM_HEADS') else [3, 6, 12, 24]
-        window_size = config.MODEL.SWIN.WINDOW_SIZE if hasattr(config.MODEL, 'SWIN') and hasattr(config.MODEL.SWIN, 'WINDOW_SIZE') else 7
-        drop_path_rate = config.MODEL.DROP_PATH_RATE if hasattr(config.MODEL, 'DROP_PATH_RATE') else 0.1
-        img_size = config.DATA.IMG_SIZE if hasattr(config, 'DATA') and hasattr(config.DATA, 'IMG_SIZE') else args.img_size
-    else:
-        # Fallback to defaults if no config (should not happen, but handle gracefully)
-        print("WARNING: No config provided, using default encoder parameters")
-        embed_dim = 96
-        depths = [2, 2, 2, 2]
-        num_heads = [3, 6, 12, 24]
-        window_size = 7
-        drop_path_rate = 0.1
-        img_size = args.img_size
-    
-    # Always use baseline with configurable decoder (flags control enhancements)
-    print("=" * 80)
-    print(f"Loading Hybrid2 with {decoder_type} Decoder")
-    print(f"   Encoder: SwinUnet (from config)")
-    if config is not None:
-        print(f"   Config: {config.MODEL.NAME if hasattr(config.MODEL, 'NAME') else 'Unknown'}")
-        print(f"   Encoder params: embed_dim={embed_dim}, depths={depths}, num_heads={num_heads}")
-    print("=" * 80)
+    """Create Hybrid-2 from the flags and the encoder settings in the config, with pretrained weights."""
     from hybrid2.model import create_hybrid2_baseline
+
+    if not args.use_baseline:
+        raise ValueError("--use_baseline is required. Usage: --use_baseline [--decoder simple|EfficientNet-B4|ResNet50]")
+
+    swin = config.MODEL.SWIN
     model = create_hybrid2_baseline(
         num_classes=args.num_classes,
-        img_size=img_size,
-        decoder=decoder_type,
-        efficientnet_variant=getattr(args, 'efficientnet_variant', 'b4'),
-        use_deep_supervision=getattr(args, 'use_deep_supervision', False),
-        use_cbam=getattr(args, 'use_cbam', False),
-        use_smart_skip=getattr(args, 'use_smart_skip', False),
-        use_cross_attn=getattr(args, 'use_cross_attn', False),
-        use_multiscale_agg=getattr(args, 'use_multiscale_agg', False),
-        use_groupnorm=use_groupnorm_value,
-        use_pos_embed=getattr(args, 'use_pos_embed', True),
-        # Pass encoder config parameters from YAML
-        encoder_embed_dim=embed_dim,
-        encoder_depths=depths,
-        encoder_num_heads=num_heads,
-        encoder_window_size=window_size,
-        encoder_drop_path_rate=drop_path_rate
+        img_size=config.DATA.IMG_SIZE,
+        decoder=args.decoder,
+        efficientnet_variant=args.efficientnet_variant,
+        use_deep_supervision=args.use_deep_supervision,
+        use_cbam=args.use_cbam,
+        use_smart_skip=args.use_smart_skip,
+        use_cross_attn=args.use_cross_attn,
+        use_multiscale_agg=args.use_multiscale_agg,
+        use_groupnorm=args.use_groupnorm and not args.use_batchnorm,
+        use_pos_embed=args.use_pos_embed,
+        use_detail_branch=args.use_detail_branch,
+        fusion_method=args.fusion_method,
+        encoder_embed_dim=swin.EMBED_DIM,
+        encoder_depths=swin.DEPTHS,
+        encoder_num_heads=swin.NUM_HEADS,
+        encoder_window_size=swin.WINDOW_SIZE,
+        encoder_drop_path_rate=config.MODEL.DROP_PATH_RATE,
+        use_checkpoint=config.TRAIN.USE_CHECKPOINT,
     )
-    
-    # Move to GPU if available
-    if torch.cuda.is_available():
-        model = model.cuda()
-        print("Model moved to CUDA")
-    else:
-        print("CUDA not available, using CPU")
-    
-    # Load pretrained encoder weights from config (Hybrid model uses SwinUnet encoder)
-    if config is not None:
-        try:
-            load_pretrained_encoder_weights(model, config)
-            print("[OK] Pretrained encoder weights loaded successfully")
-        except FileNotFoundError as e:
-            print(f"WARNING: Pretrained checkpoint not found: {e}")
-            print("   Continuing training without pretrained weights (random initialization)")
-        except Exception as e:
-            print(f"WARNING: Failed to load pretrained weights: {e}")
-            print("   Continuing training without pretrained weights (random initialization)")
-    
+    print("Hybrid-2 model options:")
+    for name, value in model.model_config.items():
+        print(f"  {name}: {value}")
+
+    model.encoder_is_pretrained = load_pretrained_weights(model, config)
     return model
 
 
@@ -477,11 +307,6 @@ def parse_arguments():
     parser.add_argument('--efficientnet_variant', type=str, default='b4', choices=['b0', 'b4'],
                        help='EfficientNet variant for simple decoder (b0, b4). Only used when --decoder simple')
     
-    # Remove these lines:
-    # parser.add_argument('--use_transunet', action='store_true', default=False, ...)
-    # parser.add_argument('--use_efficientnet', action='store_true', default=False, ...)
-    # parser.add_argument('--use_enhanced', action='store_true', default=False, ...)
-    
     # Hybrid2 baseline enhancement flags (only used with --use_baseline)
     parser.add_argument('--use_deep_supervision', action='store_true', default=False,
                        help='Enable deep supervision (auxiliary outputs)')
@@ -489,10 +314,15 @@ def parse_arguments():
                        help='Enable CBAM attention modules')
     parser.add_argument('--use_smart_skip', action='store_true', default=False,
                        help='Use smart skip connections (attention-based) instead of simple concatenation')
+    parser.add_argument('--fusion_method', type=str, default='simple',
+                       choices=['simple', 'smart', 'fourier'],
+                       help='Feature fusion method: simple (concat), smart (CBAM attention), or fourier (FFT-based)')
     parser.add_argument('--use_cross_attn', action='store_true', default=False,
                        help='Enable cross-attention bottleneck')
     parser.add_argument('--use_multiscale_agg', action='store_true', default=False,
                        help='Enable multi-scale aggregation')
+    parser.add_argument('--use_detail_branch', action='store_true', default=False,
+                       help='Add half-resolution image features to the last decoder stage to recover thin strokes')
     parser.add_argument('--use_groupnorm', action='store_true', default=True,
                        help='Use GroupNorm instead of BatchNorm (default: True)')
     parser.add_argument('--use_batchnorm', action='store_true', default=False,
@@ -525,15 +355,20 @@ def parse_arguments():
                        help='Use pre-generated patches')
     
     # Training configuration
-    parser.add_argument('--batch_size', type=int, default=4, help='Batch size')
+    parser.add_argument('--batch_size', type=int, default=8, help='Batch size')
     parser.add_argument('--max_epochs', type=int, default=300, help='Maximum number of epochs')
     parser.add_argument('--base_lr', type=float, default=0.0001, help='Base learning rate')
-    parser.add_argument('--patience', type=int, default=50, help='Early stopping patience')
+    parser.add_argument('--patience', type=int, default=70, help='Early stopping patience')
     parser.add_argument('--scheduler_type', type=str, default='OneCycleLR',
                        choices=['CosineAnnealingWarmRestarts', 'OneCycleLR', 'ReduceLROnPlateau', 'CosineAnnealingLR'],
                        help='Learning rate scheduler type')
+    parser.add_argument('--warmup_epochs', type=int, default=5,
+                       help='Linear learning-rate warm-up (not used by OneCycleLR, which has its own)')
+    parser.add_argument('--val_interval', type=int, default=1, help='Validate every N epochs')
+    parser.add_argument('--selection_metric', type=str, default='miou', choices=['miou', 'f1', 'loss'],
+                       help='Validation score that decides which model is kept (default: miou)')
     parser.add_argument('--n_gpu', type=int, default=1, help='Number of GPUs')
-    parser.add_argument('--num_workers', type=int, default=4, help='Number of data loading workers')
+    parser.add_argument('--num_workers', type=int, default=8, help='Number of data loading workers')
     parser.add_argument('--seed', type=int, default=1234, help='Random seed')
     
     # Output configuration
@@ -543,10 +378,11 @@ def parse_arguments():
     parser.add_argument('--opts', nargs='*', default=None, help='Additional options to override config')
     parser.add_argument('--zip', action='store_true', help='Use zipped dataset instead of folder dataset')
     parser.add_argument('--cache_mode', type=str, default='part', choices=['no', 'full', 'part'], help='Cache mode')
-    parser.add_argument('--resume', type=str, help='Resume from checkpoint')
+    parser.add_argument('--resume', type=str, help='Checkpoint to resume from (default: best_model_latest.pth in output_dir, if any)')
+    parser.add_argument('--no_auto_resume', action='store_true', help='Start from scratch even if output_dir holds a checkpoint')
     parser.add_argument('--accumulation_steps', type=int, help='Gradient accumulation steps')
     parser.add_argument('--use_checkpoint', action='store_true', help='Whether to use gradient checkpointing to save memory')
-    parser.add_argument('--amp_opt_level', type=str, default='O1', choices=['O0', 'O1', 'O2'], help='Mixed precision opt level')
+    parser.add_argument('--amp_opt_level', type=str, default='O1', choices=['O0', 'O1', 'O2'], help='O0 trains in full precision, O1 and O2 use automatic mixed precision')
     parser.add_argument('--tag', type=str, help='Tag of experiment')
     parser.add_argument('--eval', action='store_true', help='Perform evaluation only')
     parser.add_argument('--throughput', action='store_true', help='Test throughput only')
@@ -605,9 +441,6 @@ def main():
     # Create output directory
     os.makedirs(args.output_dir, exist_ok=True)
     
-    # Debug: Verify output_dir is correct (should not include dataset name)
-    print(f"DEBUG: args.output_dir = {args.output_dir}")
-    
     # Start training
     print("\n=== Starting Training ===")
     print("Dataset: {}".format(args.dataset))
@@ -617,8 +450,6 @@ def main():
     print("Learning rate: {}".format(args.base_lr))
     print()
     
-    # Run training with SwinUnet approach
-    # Use args.output_dir directly - it should already be the correct path
     result = trainer_hybrid(args, model, args.output_dir, train_dataset, val_dataset)
     
     print("\n=== TRAINING COMPLETED SUCCESSFULLY ===")

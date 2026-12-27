@@ -1,5 +1,5 @@
 """
-Hybrid2 package: Enhanced and Baseline Swin Models
+Hybrid2 package: Swin encoder with a CNN decoder
 """
 
 from .model import (
@@ -9,7 +9,8 @@ from .model import (
 
 from .components import (
     SimpleDecoder,
-    ResNet50Decoder
+    ResNet50Decoder,
+    EfficientNetB4Decoder
 )
 
 __all__ = [
@@ -17,4 +18,5 @@ __all__ = [
     'create_hybrid2_baseline',
     'SimpleDecoder',
     'ResNet50Decoder',
+    'EfficientNetB4Decoder',
 ]

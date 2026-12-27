@@ -1,873 +1,243 @@
 """
-GradCAM Visualization Script for CNN-Transformer Models
-Generates visualizations for Baseline and all component variants:
-- Baseline (Simple Skip)
-- Smart Skip Connection
-- Fourier Feature Fusion
-- Multi-Scale Aggregation (MSA)
-- Deep Supervision
+Grad-CAM figures for trained Hybrid-1 models.
 
-Based on: https://github.com/jacobgil/pytorch-grad-cam
+For one class, the figures show where in the patch the evidence for that class
+comes from, at the last encoder stage and at the last decoder stage. For models
+with smart or Fourier fusion, a second figure shows what the fusion does.
+
+Seg-Grad-CAM (Vinogradova et al., 2020): the score that is differentiated is the
+sum of the class logits over all pixels that are predicted as this class.
+
+Example:
+    python visualize_gradcam.py --dataset_root ../../U-DIADS-Bib-MS_patched --manuscript Latin2 \
+        --baseline_dir ./Result/a1/Latin2 --smart_skip_dir ./Result/a2/Latin2 --target_class 3
 """
 
 import argparse
+import glob
 import os
 import sys
-import warnings
-import glob
+
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image
-import matplotlib.pyplot as plt
-import matplotlib.patches as mpatches
-from matplotlib.colors import ListedColormap
-import cv2
 
-# Add paths
-sys.path.append(os.path.join(os.path.dirname(__file__), '../../common'))
-sys.path.append(os.path.join(os.path.dirname(__file__), '../../'))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../common'))
 
-warnings.filterwarnings("ignore")
+from cnn_transformer import FourierFeatureFusion, SmartSkipConnectionTransformer, tokens_to_map
+from utils.pretrained import load_checkpoint_file
+from utils.segmentation_testing import CLASS_NAMES, IMAGENET_MEAN, IMAGENET_STD, read_rgb
+from utils.segmentation_training import BEST_CHECKPOINT, CLASS_COLORS
+from vision_transformer_cnn import CNNTransformerUnet
 
-# Try to import grad-cam
-try:
-    from pytorch_grad_cam import GradCAM, GradCAMPlusPlus, ScoreCAM, AblationCAM, XGradCAM, EigenCAM
-    from pytorch_grad_cam.utils.image import show_cam_on_image, preprocess_image
-    from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
-    GRAD_CAM_AVAILABLE = True
-except ImportError:
-    print("⚠️  pytorch-grad-cam not installed. Installing...")
-    print("   Run: pip install grad-cam")
-    GRAD_CAM_AVAILABLE = False
-
-from cnn_transformer import EfficientNetSwinUNet
-from train import get_model
+FUSION_STAGES = ('H/16', 'H/8', 'H/4')
 
 
-class SegmentationModelWrapper(torch.nn.Module):
-    """
-    Wrapper to make segmentation model compatible with GradCAM.
-    GradCAM expects a model that outputs class scores, but our model outputs segmentation maps.
-    """
-    def __init__(self, model, target_class=1):
-        super().__init__()
-        self.model = model
-        self.target_class = target_class  # Class to visualize (1=Paratext, 2=Decoration, etc.)
-    
-    def forward(self, x):
-        output = self.model(x)
-        if isinstance(output, tuple):
-            # Deep supervision: use main output
-            output = output[0]
-        
-        # Get logits for target class
-        # output shape: (B, num_classes, H, W)
-        # We want to get the activation for target_class
-        if output.dim() == 4:
-            # For segmentation: return the feature map for target class
-            # GradCAM will compute gradients w.r.t. this
-            return output[:, self.target_class, :, :].unsqueeze(1)
-        return output
+def load_model(model_dir, device):
+    """Rebuild the trained model; its architecture is stored in the checkpoint."""
+    path = os.path.join(model_dir, BEST_CHECKPOINT)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"No checkpoint at {path}")
+    checkpoint = load_checkpoint_file(path)
+    if not checkpoint.get('model_config'):
+        raise RuntimeError(f"{path} was saved before Hybrid-1 was corrected. Train the model again.")
+    model = CNNTransformerUnet(model_config=checkpoint['model_config'])
+    model.load_state_dict(checkpoint['model_state'])
+    return model.to(device).eval()
 
 
-class EncoderTargetLayer:
-    """Target layer for encoder features (EfficientNet stages)"""
-    def __init__(self, model, stage_idx=3):
-        self.model = model
-        self.stage_idx = stage_idx  # 0, 1, 2, 3 for stages
-    
-    def __call__(self, x):
-        # Get encoder features
-        encoder_features = self.model.encoder(x)
-        return encoder_features[self.stage_idx]
+def select_patches(dataset_root, manuscript, target_class, num_samples):
+    """Test patches with the most pixels of the target class, at most one per page."""
+    image_dir = os.path.join(dataset_root, manuscript, 'Image', 'test')
+    mask_dir = os.path.join(dataset_root, manuscript, 'mask', 'test_labels')
+    masks = sorted(glob.glob(os.path.join(glob.escape(mask_dir), '*_zones_NA.png')))
+    if not masks:
+        raise FileNotFoundError(f"No patch masks in {mask_dir}")
+    # Syr341 uses the first five colours of the other manuscripts.
+    color = CLASS_COLORS[4 if manuscript.startswith(('CB', 'CSG')) else 6][target_class]
+    best = {}
+    for mask_path in masks:
+        name = os.path.basename(mask_path)[:-len('_zones_NA.png')]
+        page = name.rsplit('_', 1)[0]
+        pixels = int((read_rgb(mask_path) == color).all(axis=-1).sum())
+        if pixels > best.get(page, (0, None))[0]:
+            best[page] = (pixels, os.path.join(image_dir, name + '.png'))
+    if not best:
+        raise ValueError(f"Class {target_class} does not occur in the test patches of {manuscript}")
+    return [path for _, path in sorted(best.values(), reverse=True)[:num_samples]]
 
 
-class DecoderTargetLayer:
-    """Target layer for decoder features"""
-    def __init__(self, model, layer_idx=2):
-        self.model = model
-        self.layer_idx = layer_idx  # 0, 1, 2, 3 for decoder layers
-    
-    def __call__(self, x):
-        # Forward through encoder
-        encoder_features = self.model.encoder(x)
-        
-        # Adapt features
-        adapted_features = []
-        if self.model.adapter_mode == 'external':
-            for i, feat in enumerate(encoder_features):
-                adapted = self.model.feature_adapters[i](feat)
-                adapted_features.append(adapted)
-        else:
-            for i, feat in enumerate(encoder_features):
-                y = self.model.streaming_proj[i](feat)
-                y = y.flatten(2).transpose(1, 2)
-                adapted_features.append(y)
-        
-        # Bottleneck
-        x = self.model.norm(adapted_features[-1])
-        if self.model.use_bottleneck:
-            if self.model.use_multiscale_agg:
-                import torch.nn.functional as F
-                B, L, C = x.shape
-                h = w = int(L ** 0.5)
-                projected = []
-                for i, feat in enumerate(adapted_features):
-                    B_f, L_f, C_f = feat.shape
-                    h_f = w_f = int(L_f ** 0.5)
-                    proj_feat = self.model.multiscale_proj[i](feat)
-                    proj_feat = proj_feat.view(B_f, h_f, w_f, C)
-                    proj_feat = proj_feat.permute(0, 3, 1, 2)
-                    proj_feat = F.interpolate(proj_feat, size=(h, w), mode='bilinear', align_corners=False)
-                    proj_feat = proj_feat.permute(0, 2, 3, 1)
-                    proj_feat = proj_feat.reshape(B, -1, C)
-                    projected.append(proj_feat)
-                aggregated = torch.cat(projected, dim=-1)
-                fused = self.model.multiscale_fusion(aggregated)
-                x = x + fused
-            x = self.model.bottleneck_layer(x)
-        
-        # Decoder
-        for inx, layer_up in enumerate(self.model.layers_up):
-            if inx == 0:
-                x = layer_up(x)
-            elif inx <= self.layer_idx:
-                skip_features = adapted_features[3 - inx]
-                if self.model.fusion_method == 'fourier':
-                    x = self.model.skip_fusions[inx - 1](x, skip_features)
-                elif self.model.fusion_method == 'smart' and self.model.smart_skips is not None:
-                    x = self.model.smart_skips[inx - 1](skip_features, x)
-                elif self.model.fusion_method == 'simple' and self.model.simple_skips is not None:
-                    x = self.model.simple_skips[inx - 1](skip_features, x)
-                else:
-                    x = torch.cat([x, skip_features], -1)
-                    x = self.model.concat_back_dim[inx](x)
-                x = layer_up(x)
-            else:
-                break
-        
-        # Convert tokens to spatial format for visualization
-        if x.dim() == 3:  # (B, L, C)
-            B, L, C = x.shape
-            h = w = int(L ** 0.5)
-            x = x.view(B, h, w, C).permute(0, 3, 1, 2)  # (B, C, H, W)
-        
-        return x
+def to_input(image, device):
+    x = torch.from_numpy(image).to(device).permute(2, 0, 1)[None].float() / 255
+    mean = torch.tensor(IMAGENET_MEAN, device=device).view(1, 3, 1, 1)
+    std = torch.tensor(IMAGENET_STD, device=device).view(1, 3, 1, 1)
+    return (x - mean) / std
 
 
-class SkipConnectionTargetLayer:
-    """Target layer for skip connection features (for Smart Skip attention visualization)"""
-    def __init__(self, model, skip_idx=0):
-        self.model = model
-        self.skip_idx = skip_idx  # 0, 1, 2 for skip connections
-    
-    def __call__(self, x):
-        encoder_features = self.model.encoder(x)
-        
-        # Adapt features
-        adapted_features = []
-        if self.model.adapter_mode == 'external':
-            for i, feat in enumerate(encoder_features):
-                adapted = self.model.feature_adapters[i](feat)
-                adapted_features.append(adapted)
-        else:
-            for i, feat in enumerate(encoder_features):
-                y = self.model.streaming_proj[i](feat)
-                y = y.flatten(2).transpose(1, 2)
-                adapted_features.append(y)
-        
-        # Get to the skip connection point
-        x = self.model.norm(adapted_features[-1])
-        if self.model.use_bottleneck:
-            x = self.model.bottleneck_layer(x)
-        
-        # Forward to skip connection
-        for inx, layer_up in enumerate(self.model.layers_up):
-            if inx == 0:
-                x = layer_up(x)
-            elif inx == self.skip_idx + 1:
-                # This is where skip connection happens
-                skip_features = adapted_features[3 - inx]
-                
-                if self.model.fusion_method == 'smart' and self.model.smart_skips is not None:
-                    # Get attention output from smart skip
-                    skip_tokens = self.model.smart_skips[inx - 1].align(skip_features)
-                    # Convert to spatial for visualization
-                    B, L, C = skip_tokens.shape
-                    h = w = int(L ** 0.5)
-                    skip_spatial = skip_tokens.view(B, h, w, C).permute(0, 3, 1, 2)
-                    return skip_spatial
-                elif self.model.fusion_method == 'simple' and self.model.simple_skips is not None:
-                    # Get projected encoder features
-                    encoder_proj = self.model.simple_skips[inx - 1].proj(skip_features)
-                    # Convert to spatial
-                    B, L, C = encoder_proj.shape
-                    h = w = int(L ** 0.5)
-                    encoder_spatial = encoder_proj.view(B, h, w, C).permute(0, 3, 1, 2)
-                    return encoder_spatial
-                else:
-                    # Convert to spatial
-                    B, L, C = skip_features.shape
-                    h = w = int(L ** 0.5)
-                    skip_spatial = skip_features.view(B, h, w, C).permute(0, 3, 1, 2)
-                    return skip_spatial
-            else:
-                if inx < self.skip_idx + 1:
-                    x = layer_up(x)
-        
-        # Convert to spatial if still tokens
-        if x.dim() == 3:
-            B, L, C = x.shape
-            h = w = int(L ** 0.5)
-            x = x.view(B, h, w, C).permute(0, 3, 1, 2)
-        return x
+def grad_cam(features, score, size):
+    """Grad-CAM map in [0, 1]; ``features`` is (1, C, H, W) or (1, tokens, C)."""
+    gradient = torch.autograd.grad(score, features, retain_graph=True)[0]
+    if features.dim() == 3:
+        features, gradient = tokens_to_map(features), tokens_to_map(gradient)
+    weights = gradient.mean(dim=(2, 3), keepdim=True)
+    cam = F.relu((weights * features).sum(dim=1, keepdim=True))
+    cam = F.interpolate(cam, size=size, mode='bilinear', align_corners=False)[0, 0].detach()
+    return (cam / cam.max().clamp(min=1e-12)).cpu().numpy()
 
 
-def load_model_and_checkpoint(model_dir, fusion_method='simple', use_deep_supervision=False,
-                             use_multiscale_agg=False, use_bottleneck=True):
-    """Load model with specific configuration"""
-    from train import parse_arguments
-    
-    # Create args object
-    class Args:
-        pass
-    
-    args = Args()
-    args.img_size = 224
-    args.num_classes = 6
-    args.efficientnet_model = 'tf_efficientnet_b4_ns'
-    args.encoder_type = 'efficientnet'
-    args.pretrained = True
-    args.embed_dim = 96
-    args.depths_decoder = [2, 2, 2, 2]
-    args.num_heads = [3, 6, 12, 24]
-    args.window_size = 7
-    args.mlp_ratio = 4.0
-    args.qkv_bias = True
-    args.qk_scale = None
-    args.drop_rate = 0.0
-    args.attn_drop_rate = 0.0
-    args.drop_path_rate = 0.1
-    args.use_checkpoint = False
-    args.use_deep_supervision = use_deep_supervision
-    args.fusion_method = fusion_method
-    args.use_bottleneck = use_bottleneck
-    args.adapter_mode = 'streaming'
-    args.use_multiscale_agg = use_multiscale_agg
-    args.use_groupnorm = True
-    
-    # Create model
-    model = EfficientNetSwinUNet(
-        img_size=args.img_size,
-        num_classes=args.num_classes,
-        efficientnet_model=args.efficientnet_model,
-        encoder_type=args.encoder_type,
-        pretrained=args.pretrained,
-        embed_dim=args.embed_dim,
-        depths_decoder=args.depths_decoder,
-        num_heads=args.num_heads,
-        window_size=args.window_size,
-        mlp_ratio=args.mlp_ratio,
-        qkv_bias=args.qkv_bias,
-        qk_scale=args.qk_scale,
-        drop_rate=args.drop_rate,
-        attn_drop_rate=args.attn_drop_rate,
-        drop_path_rate=args.drop_path_rate,
-        use_checkpoint=args.use_checkpoint,
-        use_deep_supervision=args.use_deep_supervision,
-        fusion_method=args.fusion_method,
-        use_bottleneck=args.use_bottleneck,
-        adapter_mode=args.adapter_mode,
-        use_multiscale_agg=args.use_multiscale_agg,
-        use_groupnorm=args.use_groupnorm
-    )
-    
-    # Load checkpoint
-    checkpoint_path = os.path.join(model_dir, 'best_model_latest.pth')
-    if not os.path.exists(checkpoint_path):
-        checkpoint_path = os.path.join(model_dir, 'best_model.pth')
-    
-    if not os.path.exists(checkpoint_path):
-        raise FileNotFoundError(f"No checkpoint found in {model_dir}")
-    
-    checkpoint = torch.load(checkpoint_path, map_location='cpu')
-    if isinstance(checkpoint, dict) and 'model_state' in checkpoint:
-        model_state_dict = checkpoint['model_state']
-    else:
-        model_state_dict = checkpoint
-    
-    # Load with error handling
-    try:
-        model.load_state_dict(model_state_dict, strict=False)
-    except Exception as e:
-        print(f"⚠️  Warning: Some weights not loaded: {e}")
-        model.load_state_dict(model_state_dict, strict=False)
-    
-    model.eval()
-    if torch.cuda.is_available():
-        model = model.cuda()
-    
-    return model
+def explain(model, x, target_class):
+    """Return (encoder map, decoder map, predicted classes). Maps are None if the class is not predicted."""
+    net = model.model
+    with torch.enable_grad():
+        stem, features = net.encode(x)
+        tokens = net.adapt(features)
+        decoded, _ = net.decode(net.bottleneck(tokens), tokens)
+        logits = net.head(decoded, stem)
+        prediction = logits.argmax(dim=1)[0]
+        region = prediction == target_class
+        if not region.any():
+            return None, None, prediction.cpu().numpy()
+        score = logits[0, target_class][region].sum()
+        return (grad_cam(features[-1], score, x.shape[2:]), grad_cam(decoded, score, x.shape[2:]),
+                prediction.cpu().numpy())
 
 
-def get_sample_images(dataset_root, manuscript, num_samples=5, use_full_images=True, result_dir=None):
-    """
-    Get sample images from dataset.
-    
-    Args:
-        dataset_root: Root directory of dataset
-        manuscript: Manuscript name
-        num_samples: Number of samples to get
-        use_full_images: If True, use full images from predictions/result directory
-        result_dir: Directory containing predictions/result (e.g., Result/a4/Latin2)
-    
-    Returns:
-        List of image file paths
-    """
-    if use_full_images and result_dir:
-        # Try to get full images from predictions/result directory
-        result_image_dir = os.path.join(result_dir, 'predictions', 'result')
-        if os.path.exists(result_image_dir):
-            full_image_files = sorted(glob.glob(os.path.join(result_image_dir, '*.png')))[:num_samples]
-            if len(full_image_files) > 0:
-                print(f"  Using full images from: {result_image_dir}")
-                return full_image_files
-    
-    # Fallback to patched images from dataset
-    patch_dir = os.path.join(dataset_root, manuscript, 'Image', 'validation')
-    if not os.path.exists(patch_dir):
-        patch_dir = os.path.join(dataset_root, manuscript, 'Image', 'training')
-    
-    patch_files = sorted(glob.glob(os.path.join(patch_dir, '*.png')))[:num_samples]
-    if len(patch_files) > 0:
-        print(f"  Using patched images from: {patch_dir}")
-    return patch_files
+def overlay(image, cam):
+    heat = plt.get_cmap('jet')(cam)[..., :3]
+    return np.clip(0.5 * image / 255 + 0.5 * heat, 0, 1)
 
 
-def preprocess_image_for_model(image_path, img_size=224, keep_aspect_ratio=False):
-    """
-    Preprocess image for model input.
-    
-    Args:
-        image_path: Path to image file
-        img_size: Target size (for square images) or max dimension
-        keep_aspect_ratio: If True, resize maintaining aspect ratio and pad to square
-    
-    Returns:
-        tuple: (image_tensor, image_np) where image_np is the original resized image for visualization
-    """
-    image = Image.open(image_path).convert('RGB')
-    original_size = image.size  # (W, H)
-    
-    if keep_aspect_ratio:
-        # Resize maintaining aspect ratio, then pad to square
-        ratio = min(img_size / original_size[0], img_size / original_size[1])
-        new_size = (int(original_size[0] * ratio), int(original_size[1] * ratio))
-        image = image.resize(new_size, Image.BILINEAR)
-        
-        # Create square image with padding
-        square_image = Image.new('RGB', (img_size, img_size), (0, 0, 0))
-        paste_x = (img_size - new_size[0]) // 2
-        paste_y = (img_size - new_size[1]) // 2
-        square_image.paste(image, (paste_x, paste_y))
-        image = square_image
-    else:
-        # Simple resize to square
-        image = image.resize((img_size, img_size), Image.BILINEAR)
-    
-    # Convert to tensor and normalize
-    image_np = np.array(image).astype(np.float32) / 255.0
-    image_tensor = torch.from_numpy(image_np).permute(2, 0, 1).unsqueeze(0)  # (1, 3, H, W)
-    
-    # ImageNet normalization
-    mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
-    std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
-    image_tensor = (image_tensor - mean) / std
-    
-    return image_tensor, image_np
-
-
-def create_custom_cam(model, input_tensor, target_layer, target_class=1):
-    """Create custom GradCAM for segmentation model"""
-    if not GRAD_CAM_AVAILABLE:
+def show(axis, content, title, **kwargs):
+    axis.set_title(title, fontsize=10)
+    axis.axis('off')
+    if content is None:
+        axis.text(0.5, 0.5, 'class not predicted', ha='center', va='center', transform=axis.transAxes)
         return None
-    
-    # Wrap model for GradCAM
-    wrapped_model = SegmentationModelWrapper(model, target_class=target_class)
-    
-    # Create target layer wrapper
-    class TargetLayerWrapper(torch.nn.Module):
-        def __init__(self, target_layer_func):
-            super().__init__()
-            self.target_layer_func = target_layer_func
-        
-        def forward(self, x):
-            return self.target_layer_func(x)
-    
-    target_layer_model = TargetLayerWrapper(target_layer)
-    
-    # Create GradCAM (newer versions don't use use_cuda parameter, they auto-detect)
-    cam = GradCAM(model=wrapped_model, target_layers=[target_layer_model])
-    
-    # Generate CAM
-    grayscale_cam = cam(input_tensor=input_tensor, targets=None)
-    
-    return grayscale_cam[0]
+    return axis.imshow(content, **kwargs)
 
 
-def visualize_component_comparison(model_configs, image_paths, output_dir, dataset_root, manuscript):
-    """Generate comparison visualizations for all components"""
-    os.makedirs(output_dir, exist_ok=True)
-    
-    # Component configurations
-    components = {
-        'Baseline': {
-            'fusion_method': 'simple',
-            'use_deep_supervision': False,
-            'use_multiscale_agg': False,
-            'model_dir': None  # Will be set based on args
-        },
-        'Baseline_DS': {
-            'fusion_method': 'simple',
-            'use_deep_supervision': True,
-            'use_multiscale_agg': False,
-            'model_dir': None
-        },
-        'Smart_Skip': {
-            'fusion_method': 'smart',
-            'use_deep_supervision': False,
-            'use_multiscale_agg': False,
-            'model_dir': None
-        },
-        'Fourier': {
-            'fusion_method': 'fourier',
-            'use_deep_supervision': False,
-            'use_multiscale_agg': False,
-            'model_dir': None
-        },
-        'MSA': {
-            'fusion_method': 'simple',
-            'use_deep_supervision': False,
-            'use_multiscale_agg': True,
-            'model_dir': None
-        }
-    }
-    
-    # Update model directories from configs
-    for comp_name, comp_config in components.items():
-        if comp_name in model_configs:
-            comp_config['model_dir'] = model_configs[comp_name]
-    
-    # Process each image
-    for img_idx, image_path in enumerate(image_paths[:3]):  # Limit to 3 images for demo
-        print(f"\nProcessing image {img_idx + 1}/{len(image_paths)}: {os.path.basename(image_path)}")
-        
-        # Preprocess image
-        input_tensor, image_np = preprocess_image_for_model(image_path)
-        if torch.cuda.is_available():
-            input_tensor = input_tensor.cuda()
-        
-        # Create figure for comparison
-        fig, axes = plt.subplots(2, len(components) + 1, figsize=(5 * (len(components) + 1), 10))
-        fig.suptitle(f'GradCAM Comparison - Image {img_idx + 1}: {os.path.basename(image_path)}', 
-                     fontsize=16, fontweight='bold')
-        
-        # Show original image
-        axes[0, 0].imshow(image_np)
-        axes[0, 0].set_title('Original Image', fontsize=12, fontweight='bold')
-        axes[0, 0].axis('off')
-        axes[1, 0].axis('off')
-        
-        # Process each component
-        for comp_idx, (comp_name, comp_config) in enumerate(components.items(), 1):
-            if comp_config['model_dir'] is None or not os.path.exists(comp_config['model_dir']):
-                axes[0, comp_idx].text(0.5, 0.5, f'{comp_name}\nModel not found', 
-                                       ha='center', va='center', fontsize=10)
-                axes[0, comp_idx].axis('off')
-                axes[1, comp_idx].axis('off')
-                continue
-            
-            try:
-                # Load model
-                model = load_model_and_checkpoint(
-                    comp_config['model_dir'],
-                    fusion_method=comp_config['fusion_method'],
-                    use_deep_supervision=comp_config['use_deep_supervision'],
-                    use_multiscale_agg=comp_config['use_multiscale_agg']
-                )
-                
-                # Get prediction
-                with torch.no_grad():
-                    output = model(input_tensor)
-                    if isinstance(output, tuple):
-                        output = output[0]
-                    pred = torch.softmax(output, dim=1)
-                    pred_mask = torch.argmax(pred, dim=1)[0].cpu().numpy()
-                
-                # Create GradCAM for encoder (stage 3)
-                encoder_target = EncoderTargetLayer(model, stage_idx=3)
-                cam_encoder = create_custom_cam(model, input_tensor, encoder_target, target_class=1)
-                
-                if cam_encoder is not None:
-                    # Resize CAM to match image size
-                    cam_encoder_resized = cv2.resize(cam_encoder, (224, 224))
-                    cam_on_image = show_cam_on_image(image_np, cam_encoder_resized, use_rgb=True)
-                    
-                    axes[0, comp_idx].imshow(cam_on_image)
-                    axes[0, comp_idx].set_title(f'{comp_name}\nEncoder GradCAM', fontsize=11)
-                    axes[0, comp_idx].axis('off')
-                else:
-                    axes[0, comp_idx].text(0.5, 0.5, f'{comp_name}\nGradCAM failed', 
-                                          ha='center', va='center', fontsize=10)
-                    axes[0, comp_idx].axis('off')
-                
-                # Show prediction
-                # Create colormap for segmentation
-                colors = np.array([[0, 0, 0], [255, 0, 0], [0, 255, 0], [0, 0, 255], 
-                                  [255, 255, 0], [255, 0, 255]], dtype=np.uint8)
-                pred_colored = colors[pred_mask]
-                pred_colored = pred_colored.astype(np.float32) / 255.0
-                
-                axes[1, comp_idx].imshow(pred_colored)
-                axes[1, comp_idx].set_title(f'{comp_name}\nPrediction', fontsize=11)
-                axes[1, comp_idx].axis('off')
-                
-                del model
-                torch.cuda.empty_cache()
-                
-            except Exception as e:
-                print(f"  ⚠️  Error processing {comp_name}: {e}")
-                axes[0, comp_idx].text(0.5, 0.5, f'{comp_name}\nError: {str(e)[:30]}', 
-                                      ha='center', va='center', fontsize=9)
-                axes[0, comp_idx].axis('off')
-                axes[1, comp_idx].axis('off')
-        
-        plt.tight_layout()
-        output_path = os.path.join(output_dir, f'comparison_image_{img_idx + 1}.png')
-        plt.savefig(output_path, dpi=150, bbox_inches='tight')
-        plt.close()
-        print(f"  ✓ Saved: {output_path}")
+def save_comparison(models, image, name, target_class, output_dir, device):
+    """One column per model: encoder map, decoder map and prediction."""
+    figure, axes = plt.subplots(3, len(models) + 1, figsize=(3.2 * (len(models) + 1), 10), squeeze=False)
+    show(axes[0, 0], image, 'Patch')
+    axes[1, 0].axis('off')
+    axes[2, 0].axis('off')
+    x = to_input(image, device)
+    for column, (label, model) in enumerate(models.items(), 1):
+        encoder_cam, decoder_cam, prediction = explain(model, x, target_class)
+        colors = np.array(CLASS_COLORS[model.num_classes], dtype=np.uint8)
+        class_name = CLASS_NAMES[model.num_classes][target_class]
+        show(axes[0, column], None if encoder_cam is None else overlay(image, encoder_cam),
+             f'{label}\nencoder H/32, {class_name}')
+        show(axes[1, column], None if decoder_cam is None else overlay(image, decoder_cam),
+             f'decoder H/4, {class_name}')
+        show(axes[2, column], colors[prediction], 'prediction')
+    save_figure(figure, os.path.join(output_dir, f'gradcam_{name}.png'))
 
 
-def visualize_attention_heatmaps(model, input_tensor, output_dir, image_name):
-    """Visualize attention heatmaps for Smart Skip connections"""
-    if model.fusion_method != 'smart' or model.smart_skips is None:
-        return
-    
-    model.eval()
+def fusion_inputs(model, x):
+    """Inputs and output of every skip connection: [(encoder tokens, decoder tokens, fused tokens)]."""
+    calls = []
+    hooks = [skip.register_forward_hook(lambda module, inputs, output: calls.append((*inputs, output)))
+             for skip in model.model.skip_connections]
+    try:
+        with torch.no_grad():
+            model(x)
+    finally:
+        for hook in hooks:
+            hook.remove()
+    return calls
+
+
+def save_attention(model, image, name, output_dir, device):
+    """Smart fusion: how much attention each decoder position receives, averaged over queries and heads."""
+    figure, axes = plt.subplots(1, 4, figsize=(15, 4.2))
+    show(axes[0], image, 'Patch')
+    calls = fusion_inputs(model, to_input(image, device))
+    for axis, stage, skip, (encoder_tokens, decoder_tokens, _) in zip(
+            axes[1:], FUSION_STAGES, model.model.skip_connections, calls):
+        with torch.no_grad():
+            context = skip.norm_context(decoder_tokens)
+            weights = skip.attention(skip.align(encoder_tokens), context, context, need_weights=True)[1]
+        received = tokens_to_map(weights.mean(dim=1).unsqueeze(-1))[0, 0]
+        # 1 = as much as with uniform attention
+        plot = show(axis, (received * received.numel()).cpu().numpy(), f'attention received, {stage}', cmap='viridis')
+        figure.colorbar(plot, ax=axis, fraction=0.046)
+    save_figure(figure, os.path.join(output_dir, f'attention_{name}.png'))
+
+
+def save_spectra(model, image, name, output_dir, device):
+    """Fourier fusion: log magnitude of decoder, encoder and fused features, mean over channels."""
+    calls = fusion_inputs(model, to_input(image, device))
+    figure, axes = plt.subplots(3, 3, figsize=(10, 10))
     with torch.no_grad():
-        # Forward to get attention weights
-        encoder_features = model.encoder(input_tensor)
-        
-        # Adapt features
-        adapted_features = []
-        if model.adapter_mode == 'external':
-            for i, feat in enumerate(encoder_features):
-                adapted = model.feature_adapters[i](feat)
-                adapted_features.append(adapted)
-        else:
-            for i, feat in enumerate(encoder_features):
-                y = model.streaming_proj[i](feat)
-                y = y.flatten(2).transpose(1, 2)
-                adapted_features.append(y)
-        
-        # Get to skip connection
-        x = model.norm(adapted_features[-1])
-        if model.use_bottleneck:
-            x = model.bottleneck_layer(x)
-        
-        x = model.layers_up[0](x)
-        
-        # Visualize each skip connection
-        fig, axes = plt.subplots(1, 3, figsize=(15, 5))
-        fig.suptitle(f'Smart Skip Attention Heatmaps - {image_name}', fontsize=14, fontweight='bold')
-        
-        for skip_idx in range(min(3, len(model.smart_skips))):
-            skip_features = adapted_features[2 - skip_idx]
-            
-            # Get attention from smart skip
-            skip_tokens = model.smart_skips[skip_idx].align(skip_features)
-            
-            # Get attention weights - need to enable return_attention_weights
-            # Since MultiheadAttention doesn't return weights by default, we'll use a workaround
-            # Compute attention manually or use the output to create a proxy visualization
-            
-            # Alternative: Visualize the aligned skip tokens (attention-enhanced features)
-            # Convert tokens to spatial
-            B, L, C = skip_tokens.shape
-            h = w = int(L ** 0.5)
-            
-            # Get feature magnitude as proxy for attention
-            skip_spatial = skip_tokens.view(B, h, w, C).permute(0, 3, 1, 2)
-            # Average across channels to get spatial importance map
-            attn_map = skip_spatial[0].mean(dim=0).cpu().numpy()
-            attn_map = (attn_map - attn_map.min()) / (attn_map.max() - attn_map.min() + 1e-8)
-            
-            attn_map_resized = cv2.resize(attn_map, (224, 224))
-            
-            im = axes[skip_idx].imshow(attn_map_resized, cmap='jet')
-            axes[skip_idx].set_title(f'Skip Connection {skip_idx + 1}\n(H/{16 // (2**skip_idx)})', fontsize=11)
-            axes[skip_idx].axis('off')
-            plt.colorbar(im, ax=axes[skip_idx])
-        
-        plt.tight_layout()
-        output_path = os.path.join(output_dir, f'attention_heatmap_{image_name}.png')
-        plt.savefig(output_path, dpi=150, bbox_inches='tight')
-        plt.close()
-        print(f"  ✓ Saved attention heatmap: {output_path}")
+        for row, stage, skip, (encoder_tokens, decoder_tokens, _) in zip(
+                axes, FUSION_STAGES, model.model.skip_connections, calls):
+            decoder_map = tokens_to_map(skip.proj1(decoder_tokens)).float()
+            encoder_map = tokens_to_map(skip.proj2(encoder_tokens)).float()
+            maps = {'decoder': decoder_map, 'encoder': encoder_map,
+                    'fused': skip.fuse_spectra(decoder_map, encoder_map)}
+            for axis, (label, feature) in zip(row, maps.items()):
+                spectrum = torch.view_as_real(torch.fft.fft2(feature, norm='ortho')).pow(2).sum(-1).sqrt()
+                spectrum = torch.fft.fftshift(spectrum.mean(dim=1)[0])
+                plot = show(axis, torch.log1p(spectrum).cpu().numpy(), f'{label}, {stage}', cmap='magma')
+                figure.colorbar(plot, ax=axis, fraction=0.046)
+    figure.suptitle('log(1 + magnitude), zero frequency in the centre')
+    save_figure(figure, os.path.join(output_dir, f'spectra_{name}.png'))
 
 
-def visualize_fourier_frequency(model, input_tensor, output_dir, image_name):
-    """Visualize frequency domain for Fourier fusion"""
-    if model.fusion_method != 'fourier':
-        return
-    
-    model.eval()
-    with torch.no_grad():
-        # Get features before fusion
-        encoder_features = model.encoder(input_tensor)
-        
-        # Adapt features
-        adapted_features = []
-        if model.adapter_mode == 'external':
-            for i, feat in enumerate(encoder_features):
-                adapted = model.feature_adapters[i](feat)
-                adapted_features.append(adapted)
-        else:
-            for i, feat in enumerate(encoder_features):
-                y = model.streaming_proj[i](feat)
-                y = y.flatten(2).transpose(1, 2)
-                adapted_features.append(y)
-        
-        # Get to skip connection point
-        x = model.norm(adapted_features[-1])
-        if model.use_bottleneck:
-            x = model.bottleneck_layer(x)
-        
-        x = model.layers_up[0](x)
-        skip_features = adapted_features[2]  # First skip connection
-        
-        # Get Fourier fusion features
-        skip_fusion = model.skip_fusions[0]
-        feat1_proj = skip_fusion.proj1(x)
-        feat2_proj = skip_fusion.proj2(skip_features)
-        
-        # Reshape to spatial
-        B, L1, C = feat1_proj.shape
-        _, L2, _ = feat2_proj.shape
-        H1 = W1 = int(L1 ** 0.5)
-        H2 = W2 = int(L2 ** 0.5)
-        
-        feat1_2d = feat1_proj[0].view(H1, W1, C).permute(2, 0, 1).cpu().numpy()
-        feat2_2d = feat2_proj[0].view(H2, W2, C).permute(2, 0, 1).cpu().numpy()
-        
-        # Resize feat2 to match feat1
-        feat2_2d_resized = np.zeros_like(feat1_2d)
-        for c in range(min(feat1_2d.shape[0], feat2_2d.shape[0])):
-            feat2_2d_resized[c] = cv2.resize(feat2_2d[c], (H1, W1))
-        
-        # Compute FFT
-        feat1_fft = np.fft.fft2(feat1_2d[0])
-        feat2_fft = np.fft.fft2(feat2_2d_resized[0])
-        
-        # Get magnitude
-        feat1_mag = np.abs(feat1_fft)
-        feat2_mag = np.abs(feat2_fft)
-        
-        # Visualize
-        fig, axes = plt.subplots(2, 2, figsize=(12, 12))
-        fig.suptitle(f'Fourier Frequency Domain - {image_name}', fontsize=14, fontweight='bold')
-        
-        axes[0, 0].imshow(np.log(feat1_mag + 1), cmap='hot')
-        axes[0, 0].set_title('Decoder Features\nFrequency Magnitude', fontsize=11)
-        axes[0, 0].axis('off')
-        
-        axes[0, 1].imshow(np.log(feat2_mag + 1), cmap='hot')
-        axes[0, 1].set_title('Encoder Skip Features\nFrequency Magnitude', fontsize=11)
-        axes[0, 1].axis('off')
-        
-        # Fused magnitude
-        fused_mag = 0.5 * feat1_mag + 0.5 * feat2_mag
-        axes[1, 0].imshow(np.log(fused_mag + 1), cmap='hot')
-        axes[1, 0].set_title('Fused Features\nFrequency Magnitude', fontsize=11)
-        axes[1, 0].axis('off')
-        
-        # Difference
-        diff = np.abs(feat1_mag - feat2_mag)
-        axes[1, 1].imshow(np.log(diff + 1), cmap='coolwarm')
-        axes[1, 1].set_title('Frequency Difference', fontsize=11)
-        axes[1, 1].axis('off')
-        
-        plt.tight_layout()
-        output_path = os.path.join(output_dir, f'fourier_frequency_{image_name}.png')
-        plt.savefig(output_path, dpi=150, bbox_inches='tight')
-        plt.close()
-        print(f"  ✓ Saved frequency visualization: {output_path}")
+def save_figure(figure, path):
+    figure.tight_layout()
+    figure.savefig(path, dpi=150, bbox_inches='tight')
+    plt.close(figure)
+    print(f"Saved {path}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Generate GradCAM visualizations for all model components')
+    parser = argparse.ArgumentParser(description='Grad-CAM figures for trained Hybrid-1 models')
     parser.add_argument('--dataset_root', type=str, required=True,
-                       help='Root directory of dataset (e.g., ../../U-DIADS-Bib-MS_patched)')
-    parser.add_argument('--manuscript', type=str, required=True,
-                       help='Manuscript name (e.g., Latin2)')
-    parser.add_argument('--output_dir', type=str, default='./gradcam_visualizations',
-                       help='Output directory for visualizations')
-    parser.add_argument('--baseline_dir', type=str,
-                       help='Model directory for baseline (simple skip)')
-    parser.add_argument('--baseline_ds_dir', type=str,
-                       help='Model directory for baseline + deep supervision')
-    parser.add_argument('--smart_skip_dir', type=str,
-                       help='Model directory for smart skip')
-    parser.add_argument('--fourier_dir', type=str,
-                       help='Model directory for fourier fusion')
-    parser.add_argument('--msa_dir', type=str,
-                       help='Model directory for multi-scale aggregation')
-    parser.add_argument('--num_samples', type=int, default=5,
-                       help='Number of sample images to process')
-    
+                        help='Patched dataset, e.g. ../../U-DIADS-Bib-MS_patched')
+    parser.add_argument('--manuscript', type=str, required=True, help='Manuscript name, e.g. Latin2')
+    parser.add_argument('--output_dir', type=str, default='./gradcam_visualizations')
+    parser.add_argument('--target_class', type=int, default=3, help='Class to explain (default: 3, main text)')
+    parser.add_argument('--num_samples', type=int, default=5, help='Number of test patches')
+    model_dirs = {
+        'Baseline': '--baseline_dir',
+        'Deep supervision': '--baseline_ds_dir',
+        'Smart skip': '--smart_skip_dir',
+        'Fourier': '--fourier_dir',
+        'Multi-scale': '--msa_dir',
+    }
+    for label, flag in model_dirs.items():
+        parser.add_argument(flag, type=str, help=f'Folder with the checkpoint of the "{label}" model')
     args = parser.parse_args()
-    
-    if not GRAD_CAM_AVAILABLE:
-        print("❌ Error: pytorch-grad-cam not installed!")
-        print("   Install with: pip install grad-cam")
-        return
-    
-    print("=" * 80)
-    print("GradCAM Visualization for CNN-Transformer Models")
-    print("=" * 80)
-    
-    # Get sample images - prefer full images from result directory
-    # Try to get from the first available model directory
-    result_dir_for_images = None
-    if args.baseline_ds_dir and os.path.exists(args.baseline_ds_dir):
-        result_dir_for_images = args.baseline_ds_dir
-    elif args.baseline_dir and os.path.exists(args.baseline_dir):
-        result_dir_for_images = args.baseline_dir
-    
-    image_paths = get_sample_images(
-        args.dataset_root, 
-        args.manuscript, 
-        args.num_samples,
-        use_full_images=True,
-        result_dir=result_dir_for_images
-    )
-    if len(image_paths) == 0:
-        print(f"❌ No images found in {args.dataset_root}/{args.manuscript}")
-        return
-    
-    print(f"\n✓ Found {len(image_paths)} sample images")
-    
-    # Model configurations
-    model_configs = {}
-    if args.baseline_dir:
-        model_configs['Baseline'] = args.baseline_dir
-    if args.baseline_ds_dir:
-        model_configs['Baseline_DS'] = args.baseline_ds_dir
-    if args.smart_skip_dir:
-        model_configs['Smart_Skip'] = args.smart_skip_dir
-    if args.fourier_dir:
-        model_configs['Fourier'] = args.fourier_dir
-    if args.msa_dir:
-        model_configs['MSA'] = args.msa_dir
-    
-    if len(model_configs) == 0:
-        print("⚠️  Warning: No model directories provided. Using default paths.")
-        # Try to find models in Result directories
-        result_base = './Result'
-        if os.path.exists(result_base):
-            for subdir in os.listdir(result_base):
-                subdir_path = os.path.join(result_base, subdir)
-                if os.path.isdir(subdir_path):
-                    manuscript_dir = os.path.join(subdir_path, args.manuscript)
-                    if os.path.exists(manuscript_dir):
-                        if 'baseline' in subdir.lower() and 'deepsupervision' in subdir.lower():
-                            model_configs['Baseline_DS'] = manuscript_dir
-                        elif 'smart' in subdir.lower():
-                            model_configs['Smart_Skip'] = manuscript_dir
-                        elif 'fourier' in subdir.lower():
-                            model_configs['Fourier'] = manuscript_dir
-    
-    print(f"\n✓ Found {len(model_configs)} model configurations")
-    for name, path in model_configs.items():
-        print(f"  - {name}: {path}")
-    
-    # Create output directory
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    folders = {label: getattr(args, flag[2:]) for label, flag in model_dirs.items()}
+    models = {label: load_model(folder, device) for label, folder in folders.items() if folder}
+    if not models:
+        parser.error(f"give at least one of {', '.join(model_dirs.values())}")
+    num_classes = min(model.num_classes for model in models.values())
+    if not 0 <= args.target_class < num_classes:
+        parser.error(f"--target_class must be between 0 and {num_classes - 1}")
+
     os.makedirs(args.output_dir, exist_ok=True)
-    
-    # Generate comparison visualizations
-    print("\n" + "=" * 80)
-    print("Generating Component Comparison Visualizations...")
-    print("=" * 80)
-    visualize_component_comparison(model_configs, image_paths, args.output_dir, 
-                                  args.dataset_root, args.manuscript)
-    
-    # Generate component-specific visualizations
-    print("\n" + "=" * 80)
-    print("Generating Component-Specific Visualizations...")
-    print("=" * 80)
-    
-    for comp_name, model_dir in model_configs.items():
-        if not os.path.exists(model_dir):
-            continue
-        
-        print(f"\nProcessing {comp_name}...")
-        
-        # Determine configuration
-        fusion_method = 'simple'
-        use_deep_supervision = False
-        use_multiscale_agg = False
-        
-        if 'smart' in comp_name.lower():
-            fusion_method = 'smart'
-        elif 'fourier' in comp_name.lower():
-            fusion_method = 'fourier'
-        if 'ds' in comp_name.lower() or 'deep' in comp_name.lower():
-            use_deep_supervision = True
-        if 'msa' in comp_name.lower():
-            use_multiscale_agg = True
-        
-        try:
-            model = load_model_and_checkpoint(
-                model_dir,
-                fusion_method=fusion_method,
-                use_deep_supervision=use_deep_supervision,
-                use_multiscale_agg=use_multiscale_agg
-            )
-            
-            # Process first image for detailed analysis
-            if len(image_paths) > 0:
-                input_tensor, image_np = preprocess_image_for_model(image_paths[0])
-                if torch.cuda.is_available():
-                    input_tensor = input_tensor.cuda()
-                
-                image_name = os.path.splitext(os.path.basename(image_paths[0]))[0]
-                
-                # Smart Skip: Attention heatmaps
-                if fusion_method == 'smart':
-                    visualize_attention_heatmaps(model, input_tensor, args.output_dir, 
-                                                f"{comp_name}_{image_name}")
-                
-                # Fourier: Frequency domain
-                if fusion_method == 'fourier':
-                    visualize_fourier_frequency(model, input_tensor, args.output_dir,
-                                               f"{comp_name}_{image_name}")
-            
-            del model
-            torch.cuda.empty_cache()
-            
-        except Exception as e:
-            print(f"  ⚠️  Error processing {comp_name}: {e}")
-            import traceback
-            traceback.print_exc()
-    
-    print("\n" + "=" * 80)
-    print("✓ Visualization Complete!")
-    print(f"  Output directory: {args.output_dir}")
-    print("=" * 80)
+    for path in select_patches(args.dataset_root, args.manuscript, args.target_class, args.num_samples):
+        name = os.path.splitext(os.path.basename(path))[0]
+        image = read_rgb(path)
+        save_comparison(models, image, name, args.target_class, args.output_dir, device)
+        for label, model in models.items():
+            tag = f"{label.lower().replace(' ', '_')}_{name}"
+            fusion = model.model.skip_connections[0]
+            if isinstance(fusion, SmartSkipConnectionTransformer):
+                save_attention(model, image, tag, args.output_dir, device)
+            elif isinstance(fusion, FourierFeatureFusion):
+                save_spectra(model, image, tag, args.output_dir, device)
 
 
 if __name__ == '__main__':
     main()
-

@@ -1,15 +1,39 @@
 """
-Hybrid2 Components: All building blocks for Hybrid2 models
-Contains: Swin Encoder, Improvements (CBAM, CrossAttention, etc.), Decoders (Baseline & Enhanced)
+Hybrid2 Components: Swin encoder and CNN decoders.
+
+Skip connections, attention and multi-scale aggregation are in ``enhancements.py``.
 """
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import torch.utils.checkpoint as checkpoint
-from einops import rearrange
-from timm.models.layers import DropPath, to_2tuple, trunc_normal_
-import timm
+
+try:
+    from timm.layers import DropPath, to_2tuple, trunc_normal_
+except ImportError:  # timm < 0.9
+    from timm.models.layers import DropPath, to_2tuple, trunc_normal_
+
+from .enhancements import (
+    CrossAttentionBottleneck,
+    DetailBranch,
+    ImprovedCBAM,
+    MultiScaleAggregation,
+    PositionalEmbedding2D,
+    create_skip_connection,
+    get_norm_layer,
+    resolve_fusion_method,
+)
+
+
+def init_transformer_weights(m):
+    """Weight initialisation used by Swin Transformer."""
+    if isinstance(m, nn.Linear):
+        trunc_normal_(m.weight, std=.02)
+        if m.bias is not None:
+            nn.init.constant_(m.bias, 0)
+    elif isinstance(m, nn.LayerNorm):
+        nn.init.constant_(m.bias, 0)
+        nn.init.constant_(m.weight, 1.0)
 
 
 # ============================================================================
@@ -256,12 +280,17 @@ class BasicLayer(nn.Module):
         else:
             self.downsample = None
 
-    def forward(self, x):
+    def forward_blocks(self, x):
+        """Run the transformer blocks only, at the resolution of this stage."""
         for blk in self.blocks:
-            if self.use_checkpoint:
-                x = checkpoint.checkpoint(blk, x)
+            if self.use_checkpoint and self.training:
+                x = checkpoint.checkpoint(blk, x, use_reentrant=False)
             else:
                 x = blk(x)
+        return x
+
+    def forward(self, x):
+        x = self.forward_blocks(x)
         if self.downsample is not None:
             x = self.downsample(x)
         return x
@@ -302,6 +331,8 @@ class SwinEncoder(nn.Module):
     Swin Transformer encoder that extracts multi-scale features for segmentation.
     
     Provides 4 feature levels at different scales (strides 4, 8, 16, 32) suitable for CNN decoders.
+    Each level is the normalised output of that stage's transformer blocks, taken before
+    the patch merging that leads to the next stage.
     """
     
     def __init__(self, img_size=224, patch_size=4, in_chans=3, num_classes=1000,
@@ -351,17 +382,12 @@ class SwinEncoder(nn.Module):
                                use_checkpoint=use_checkpoint)
             self.layers.append(layer)
 
+        # Output norms. Stage 4 uses ``self.norm``, which pretrained checkpoints contain;
+        # stages 1-3 have no counterpart there and are trained from scratch.
+        self.out_norms = nn.ModuleList([
+            norm_layer(int(embed_dim * 2 ** i)) for i in range(self.num_layers - 1)])
         self.norm = norm_layer(self.num_features)
-        self.apply(self._init_weights)
-
-    def _init_weights(self, m):
-        if isinstance(m, nn.Linear):
-            trunc_normal_(m.weight, std=.02)
-            if isinstance(m, nn.Linear) and m.bias is not None:
-                nn.init.constant_(m.bias, 0)
-        elif isinstance(m, nn.LayerNorm):
-            nn.init.constant_(m.bias, 0)
-            nn.init.constant_(m.weight, 1.0)
+        self.apply(init_transformer_weights)
 
     def forward(self, x):
         """Forward pass through Swin encoder."""
@@ -371,20 +397,16 @@ class SwinEncoder(nn.Module):
         x = self.pos_drop(x)
         
         features = []
-        for layer in self.layers:
-            features.append(x)
-            x = layer(x)
-        
-        # Convert token sequences back to feature maps
-        feature_maps = []
-        for i, feat in enumerate(features):
-            B, L, C = feat.shape
-            H = W = int(L ** 0.5)
-            feat_map = feat.transpose(1, 2).view(B, C, H, W)
-            feature_maps.append(feat_map)
-        
-        return feature_maps
-    
+        for i, layer in enumerate(self.layers):
+            x = layer.forward_blocks(x)
+            norm = self.norm if i == self.num_layers - 1 else self.out_norms[i]
+            H, W = layer.input_resolution
+            features.append(norm(x).transpose(1, 2).reshape(x.shape[0], -1, H, W))
+            if layer.downsample is not None:
+                x = layer.downsample(x)
+
+        return features
+
     def get_channels(self):
         """Get the number of channels for each feature level."""
         return [int(self.embed_dim * 2 ** i) for i in range(self.num_layers)]
@@ -395,2049 +417,303 @@ class SwinEncoder(nn.Module):
 
 
 # ============================================================================
-# IMPROVEMENTS & ATTENTION MECHANISMS (CBAM, CrossAttention, etc.)
+# DECODER BUILDING BLOCKS
 # ============================================================================
-
-def get_norm_layer(channels, norm_type='group', num_groups=32):
-    """Factory function for normalization layers."""
-    if norm_type == 'group':
-        num_groups = min(num_groups, channels)
-        while channels % num_groups != 0:
-            num_groups -= 1
-        return nn.GroupNorm(num_groups=num_groups, num_channels=channels)
-    else:
-        return nn.BatchNorm2d(channels)
-
-
-class ImprovedChannelAttention(nn.Module):
-    """Channel Attention with GroupNorm."""
-    
-    def __init__(self, channels, reduction=16):
-        super().__init__()
-        self.avg_pool = nn.AdaptiveAvgPool2d(1)
-        self.max_pool = nn.AdaptiveMaxPool2d(1)
-        self.fc = nn.Sequential(
-            nn.Conv2d(channels, channels // reduction, 1, bias=False),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(channels // reduction, channels, 1, bias=False)
-        )
-        self.sigmoid = nn.Sigmoid()
-    
-    def forward(self, x):
-        avg_out = self.fc(self.avg_pool(x))
-        max_out = self.fc(self.max_pool(x))
-        out = self.sigmoid(avg_out + max_out)
-        return x * out
-
-
-class ImprovedSpatialAttention(nn.Module):
-    """Spatial Attention Module."""
-    
-    def __init__(self, kernel_size=7):
-        super().__init__()
-        self.conv = nn.Conv2d(2, 1, kernel_size, padding=kernel_size//2, bias=False)
-        self.sigmoid = nn.Sigmoid()
-    
-    def forward(self, x):
-        avg_out = torch.mean(x, dim=1, keepdim=True)
-        max_out, _ = torch.max(x, dim=1, keepdim=True)
-        out = torch.cat([avg_out, max_out], dim=1)
-        out = self.sigmoid(self.conv(out))
-        return x * out
-
-
-class ImprovedCBAM(nn.Module):
-    """CBAM (Convolutional Block Attention Module) with GroupNorm support."""
-    
-    def __init__(self, channels, reduction=16):
-        super().__init__()
-        self.channel_attention = ImprovedChannelAttention(channels, reduction)
-        self.spatial_attention = ImprovedSpatialAttention()
-    
-    def forward(self, x):
-        x = self.channel_attention(x)
-        x = self.spatial_attention(x)
-        return x
-
-
-class ImprovedSmartSkipConnection(nn.Module):
-    """Smart Skip Connection with GroupNorm and CBAM attention."""
-    
-    def __init__(self, encoder_channels, decoder_channels, fusion_type='concat', use_pos_embed=True):
-        super().__init__()
-        self.fusion_type = fusion_type
-        self.use_pos_embed = use_pos_embed
-        
-        self.align = nn.Sequential(
-            nn.Conv2d(encoder_channels, decoder_channels, 1, bias=False),
-            get_norm_layer(decoder_channels, 'group'),
-            nn.ReLU(inplace=True)
-        )
-        
-        self.attention = ImprovedCBAM(decoder_channels)
-        
-        if fusion_type == 'add':
-            self.fuse = None
-        elif fusion_type == 'concat':
-            self.fuse = nn.Sequential(
-                nn.Conv2d(decoder_channels * 2, decoder_channels, 3, padding=1, bias=False),
-                get_norm_layer(decoder_channels, 'group'),
-                nn.ReLU(inplace=True)
-            )
-    
-    def forward(self, encoder_feat, decoder_feat):
-        skip_feat = self.align(encoder_feat)
-        
-        # Upsample encoder features to match decoder spatial size
-        if skip_feat.shape[2:] != decoder_feat.shape[2:]:
-            skip_feat = F.interpolate(skip_feat, size=decoder_feat.shape[2:], 
-                                    mode='bilinear', align_corners=False)
-        
-        skip_feat = self.attention(skip_feat)
-        
-        if self.fusion_type == 'add':
-            return decoder_feat + skip_feat
-        elif self.fusion_type == 'concat':
-            fused = torch.cat([decoder_feat, skip_feat], dim=1)
-            return self.fuse(fused)
-        else:
-            return skip_feat
-
-
-class PositionalEmbedding2D(nn.Module):
-    """2D Learnable Positional Embeddings."""
-    
-    def __init__(self, channels, height, width):
-        super().__init__()
-        self.pos_embed = nn.Parameter(torch.randn(1, channels, height, width) * 0.02)
-        self.channels = channels
-        self.height = height
-        self.width = width
-    
-    def forward(self, x):
-        B, C, H, W = x.shape
-        if H != self.height or W != self.width:
-            pos_embed = F.interpolate(self.pos_embed, size=(H, W), mode='bilinear', align_corners=False)
-        else:
-            pos_embed = self.pos_embed
-        return x + pos_embed
-
-
-class MultiScaleAggregation(nn.Module):
-    """Multi-Scale Feature Aggregation."""
-    
-    def __init__(self, encoder_channels_list, out_channels, target_size=None):
-        super().__init__()
-        self.target_size = target_size
-        
-        self.projections = nn.ModuleList([
-            nn.Sequential(
-                nn.Conv2d(ch, out_channels, 1, bias=False),
-                get_norm_layer(out_channels, 'group'),
-                nn.ReLU(inplace=True)
-            )
-            for ch in encoder_channels_list
-        ])
-        
-        self.fusion = nn.Sequential(
-            nn.Conv2d(out_channels * len(encoder_channels_list), out_channels, 1, bias=False),
-            get_norm_layer(out_channels, 'group'),
-            nn.ReLU(inplace=True)
-        )
-    
-    def forward(self, features_list):
-        if self.target_size is None:
-            self.target_size = features_list[0].shape[2:]
-        
-        projected = []
-        for feat, proj in zip(features_list, self.projections):
-            feat_proj = proj(feat)
-            if feat_proj.shape[2:] != self.target_size:
-                feat_proj = F.interpolate(feat_proj, size=self.target_size, mode='bilinear', align_corners=False)
-            projected.append(feat_proj)
-        
-        concatenated = torch.cat(projected, dim=1)
-        fused = self.fusion(concatenated)
-        return fused
-
-
-class CrossAttentionBottleneck(nn.Module):
-    """Cross-Attention Bottleneck for querying encoder tokens."""
-    
-    def __init__(self, decoder_dim, encoder_dim, num_heads=8, mlp_ratio=4.0, dropout=0.1):
-        super().__init__()
-        self.decoder_dim = decoder_dim
-        self.encoder_dim = encoder_dim
-        
-        self.cross_attn = nn.MultiheadAttention(
-            embed_dim=decoder_dim,
-            num_heads=num_heads,
-            kdim=encoder_dim,
-            vdim=encoder_dim,
-            dropout=dropout,
-            batch_first=False
-        )
-        
-        self.norm1 = nn.LayerNorm(decoder_dim)
-        self.norm2 = nn.LayerNorm(decoder_dim)
-        
-        mlp_hidden_dim = int(decoder_dim * mlp_ratio)
-        self.ffn = nn.Sequential(
-            nn.Linear(decoder_dim, mlp_hidden_dim),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(mlp_hidden_dim, decoder_dim),
-            nn.Dropout(dropout)
-        )
-    
-    def forward(self, decoder_feat, encoder_tokens):
-        B, C, H, W = decoder_feat.shape
-        decoder_seq = decoder_feat.flatten(2).permute(2, 0, 1)
-        encoder_seq = encoder_tokens.permute(1, 0, 2)
-        
-        attn_out, _ = self.cross_attn(query=decoder_seq, key=encoder_seq, value=encoder_seq)
-        decoder_seq = self.norm1(decoder_seq + attn_out)
-        ffn_out = self.ffn(decoder_seq)
-        decoder_seq = self.norm2(decoder_seq + ffn_out)
-        
-        output = decoder_seq.permute(1, 2, 0).reshape(B, C, H, W)
-        return output
-
-
-class ImprovedDecoderBlockWithCrossAttn(nn.Module):
-    """Decoder block with cross-attention, multi-scale aggregation, and positional embeddings."""
-    
-    def __init__(self, in_channels, out_channels, encoder_channels_list=None, 
-                 use_cross_attn=False, encoder_dim=None, use_pos_embed=True):
-        super().__init__()
-        self.use_cross_attn = use_cross_attn
-        self.use_pos_embed = use_pos_embed
-        
-        self.conv1 = nn.Sequential(
-            nn.Conv2d(in_channels, out_channels, 3, padding=1, bias=False),
-            get_norm_layer(out_channels, 'group'),
-            nn.ReLU(inplace=True)
-        )
-        
-        self.conv2 = nn.Sequential(
-            nn.Conv2d(out_channels, out_channels, 3, padding=1, bias=False),
-            get_norm_layer(out_channels, 'group'),
-            nn.ReLU(inplace=True)
-        )
-        
-        self.residual = nn.Conv2d(in_channels, out_channels, 1) if in_channels != out_channels else nn.Identity()
-        self.attention = ImprovedCBAM(out_channels)
-        
-        if use_pos_embed:
-            self.pos_embed = None
-        
-        if use_cross_attn and encoder_dim is not None:
-            self.cross_attn = CrossAttentionBottleneck(out_channels, encoder_dim)
-        else:
-            self.cross_attn = None
-        
-        self.dropout = nn.Dropout2d(0.1)
-    
-    def forward(self, x, encoder_tokens=None):
-        identity = x
-        out = self.conv1(x)
-        out = self.conv2(out)
-        out = out + self.residual(identity)
-        out = self.attention(out)
-        
-        if self.use_pos_embed:
-            if self.pos_embed is None or self.pos_embed.height != out.shape[2]:
-                self.pos_embed = PositionalEmbedding2D(
-                    out.shape[1], out.shape[2], out.shape[3]
-                ).to(out.device)
-            out = self.pos_embed(out)
-        
-        if self.cross_attn is not None and encoder_tokens is not None:
-            out = self.cross_attn(out, encoder_tokens)
-        
-        out = self.dropout(out)
-        return out
-
-
-class DeepDecoderBlock(nn.Module):
-    """Deep CNN decoder block with residual connections and attention."""
-    
-    def __init__(self, in_channels, out_channels, dropout=0.2):
-        super().__init__()
-        
-        self.conv1 = nn.Sequential(
-            nn.Conv2d(in_channels, out_channels, 3, padding=1, bias=False),
-            get_norm_layer(out_channels, 'group'),
-            nn.ReLU(inplace=True)
-        )
-        
-        self.conv2 = nn.Sequential(
-            nn.Conv2d(out_channels, out_channels, 3, padding=1, bias=False),
-            get_norm_layer(out_channels, 'group'),
-            nn.ReLU(inplace=True)
-        )
-        
-        self.residual = nn.Conv2d(in_channels, out_channels, 1) if in_channels != out_channels else nn.Identity()
-        self.attention = ImprovedCBAM(out_channels)
-        self.pos_embed = None
-        self.dropout = nn.Dropout2d(dropout)
-    
-    def forward(self, x):
-        identity = x
-        out = self.conv1(x)
-        out = self.conv2(out)
-        out = out + self.residual(identity)
-        out = self.attention(out)
-        
-        if self.pos_embed is None or self.pos_embed.height != out.shape[2]:
-            self.pos_embed = PositionalEmbedding2D(
-                out.shape[1], out.shape[2], out.shape[3]
-            ).to(out.device)
-        out = self.pos_embed(out)
-        out = self.dropout(out)
-        return out
-
-
-# ============================================================================
-# BASELINE DECODER (Simple EfficientNet-style)
-# ============================================================================
-
-class SimpleSkipConnection(nn.Module):
-    """Simple skip connection: Convert token features to CNN features and concatenate."""
-    
-    def __init__(self, encoder_channels, decoder_channels, use_groupnorm=True):
-        super().__init__()
-        norm_layer = get_norm_layer(decoder_channels, 'group' if use_groupnorm else 'batch')
-        norm_layer_fuse = get_norm_layer(decoder_channels, 'group' if use_groupnorm else 'batch')
-        
-        self.proj = nn.Sequential(
-            nn.Conv2d(encoder_channels, decoder_channels, 1, bias=False),
-            norm_layer,
-            nn.ReLU(inplace=True)
-        )
-        self.fuse = nn.Sequential(
-            nn.Conv2d(decoder_channels * 2, decoder_channels, 3, padding=1, bias=False),
-            norm_layer_fuse,
-            nn.ReLU(inplace=True)
-        )
-    
-    def forward(self, encoder_feat, decoder_feat):
-        encoder_proj = self.proj(encoder_feat)
-        
-        # Upsample encoder features to match decoder spatial size
-        if encoder_proj.shape[2:] != decoder_feat.shape[2:]:
-            encoder_proj = F.interpolate(encoder_proj, size=decoder_feat.shape[2:], 
-                                       mode='bilinear', align_corners=False)
-        
-        fused = torch.cat([decoder_feat, encoder_proj], dim=1)
-        fused = self.fuse(fused)
-        return fused
-
 
 class SimpleDecoderBlock(nn.Module):
-    """Simple CNN decoder block with BatchNorm or GroupNorm support."""
-    
-    def __init__(self, in_channels, out_channels, use_batchnorm=True, use_groupnorm=False):
+    """Two 3x3 convolutions with GroupNorm or BatchNorm."""
+
+    def __init__(self, in_channels, out_channels, use_groupnorm=True):
         super().__init__()
+        norm_type = 'group' if use_groupnorm else 'batch'
         self.conv1 = nn.Conv2d(in_channels, out_channels, 3, padding=1, bias=False)
-        
-        # Choose normalization layer
-        if use_groupnorm:
-            self.bn1 = get_norm_layer(out_channels, 'group')
-        elif use_batchnorm:
-            self.bn1 = nn.BatchNorm2d(out_channels)
-        else:
-            self.bn1 = nn.Identity()
-            
-        self.relu1 = nn.ReLU(inplace=True)
-        
+        self.bn1 = get_norm_layer(out_channels, norm_type)
         self.conv2 = nn.Conv2d(out_channels, out_channels, 3, padding=1, bias=False)
-        
-        # Choose normalization layer
-        if use_groupnorm:
-            self.bn2 = get_norm_layer(out_channels, 'group')
-        elif use_batchnorm:
-            self.bn2 = nn.BatchNorm2d(out_channels)
-        else:
-            self.bn2 = nn.Identity()
-            
-        self.relu2 = nn.ReLU(inplace=True)
-    
+        self.bn2 = get_norm_layer(out_channels, norm_type)
+        self.relu = nn.ReLU(inplace=True)
+
     def forward(self, x):
-        x = self.conv1(x)
-        x = self.bn1(x)
-        x = self.relu1(x)
-        x = self.conv2(x)
-        x = self.bn2(x)
-        x = self.relu2(x)
-        return x
+        x = self.relu(self.bn1(self.conv1(x)))
+        return self.relu(self.bn2(self.conv2(x)))
 
-
-class BaselineHybrid2Decoder(nn.Module):
-    """
-    Baseline Hybrid2 Decoder:
-    - Swin Bottleneck (2 Swin blocks)
-    - EfficientNet-style CNN decoder
-    - Simple skip connections
-    - BatchNorm (not GroupNorm)
-    - No attention mechanisms (optional via flags)
-    
-    All enhancements can be enabled via flags.
-    """
-    
-    def __init__(self, encoder_channels, num_classes=6, 
-                 efficientnet_variant='b4',
-                 use_deep_supervision=False, use_cbam=False, 
-                 use_smart_skip=False, use_cross_attn=False,
-                 use_multiscale_agg=False, use_groupnorm=True,
-                 use_pos_embed=True,  # Default True to match SwinUnet pattern
-                 use_bottleneck_swin=True,
-                 img_size=224):
-        super().__init__()
-        
-        self.num_classes = num_classes
-        self.encoder_channels = encoder_channels
-        self.efficientnet_variant = efficientnet_variant
-        self.use_deep_supervision = use_deep_supervision
-        self.use_cbam = use_cbam
-        self.use_smart_skip = use_smart_skip
-        self.use_cross_attn = use_cross_attn
-        self.use_multiscale_agg = use_multiscale_agg
-        self.use_groupnorm = use_groupnorm
-        self.use_pos_embed = use_pos_embed
-        self.use_bottleneck_swin = use_bottleneck_swin
-        
-        if efficientnet_variant == 'b0':
-            decoder_channels = [128, 64, 32, 16]
-        elif efficientnet_variant == 'b4':
-            decoder_channels = [256, 128, 64, 32]
-        else:
-            raise ValueError(f"Unsupported EfficientNet variant: {efficientnet_variant}")
-        
-        self.decoder_channels = decoder_channels
-        
-        print("=" * 80)
-        print(" BASELINE Hybrid2 Decoder")
-        print("=" * 80)
-        print(f"  - EfficientNet Variant: {efficientnet_variant}")
-        print(f"  - Decoder Channels: {decoder_channels}")
-        print(f"  - Bottleneck Swin Blocks: {use_bottleneck_swin}")
-        print(f"\n Optional Features:")
-        print(f"  - Deep Supervision: {use_deep_supervision}")
-        print(f"  - CBAM Attention: {use_cbam}")
-        print(f"  - Smart Skip Connections: {use_smart_skip}")
-        print(f"  - Cross-Attention: {use_cross_attn}")
-        print(f"  - Multi-Scale Aggregation: {use_multiscale_agg}")
-        print(f"  - GroupNorm: {use_groupnorm} (else BatchNorm)")
-        print(f"  - Positional Embeddings: {use_pos_embed}")
-        print("=" * 80)
-        
-        # Feature projections
-        self.encoder_projections = nn.ModuleList([
-            nn.Sequential(
-                nn.Conv2d(enc_ch, dec_ch, 1, bias=False),
-                self._get_norm_layer(dec_ch),
-                nn.ReLU(inplace=True)
-            )
-            for enc_ch, dec_ch in zip(encoder_channels, decoder_channels)
-        ])
-        
-        # Multi-scale aggregation (optional)
-        if use_multiscale_agg:
-            self.multiscale_agg = MultiScaleAggregation(
-                encoder_channels_list=encoder_channels,
-                out_channels=decoder_channels[3],
-                target_size=None
-            )
-        else:
-            self.multiscale_agg = None
-        
-        # Bottleneck: 2 Swin blocks (baseline)
-        if use_bottleneck_swin:
-            bottleneck_resolution = (img_size // 32, img_size // 32)
-            # Use encoder dimension (768) instead of decoder dimension (32)
-            encoder_dim = encoder_channels[3]  # 768
-            bottleneck_dim = encoder_dim  # 768 (match encoder dimension)
-            
-            # Choose num_heads for 768 dimension (should be 24, matching encoder Stage 4)
-            if bottleneck_dim == 768:
-                bottleneck_num_heads = 24  # 768 / 24 = 32 per head (matches encoder Stage 4)
-            elif bottleneck_dim % 24 == 0:
-                bottleneck_num_heads = 24
-            elif bottleneck_dim % 16 == 0:
-                bottleneck_num_heads = 16
-            elif bottleneck_dim % 8 == 0:
-                bottleneck_num_heads = 8
-            else:
-                bottleneck_num_heads = 8  # Default fallback
-            
-            # No token projection needed - use encoder dimension directly
-            self.token_projection = None
-            
-            # Feature map projection: project from bottleneck output (768) to decoder input (32)
-            decoder_dim = decoder_channels[3]  # 32
-            self.feature_projection = nn.Sequential(
-                nn.Conv2d(encoder_dim, decoder_dim, 1, bias=False),
-                self._get_norm_layer(decoder_dim),
-                nn.ReLU(inplace=True)
-            )
-            
-            # Projection layers for MSA/p4 to encoder dimension (for token processing)
-            # Used when MSA is enabled or when encoder_tokens not available
-            self.msa_to_encoder_proj = nn.Sequential(
-                nn.Conv2d(decoder_dim, encoder_dim, 1, bias=False),
-                self._get_norm_layer(encoder_dim),
-                nn.ReLU(inplace=True)
-            )
-            self.p4_to_encoder_proj = self.msa_to_encoder_proj  # Same projection for p4
-            
-            self.bottleneck_layer = BasicLayer(
-                dim=bottleneck_dim,  # 768
-                input_resolution=bottleneck_resolution,
-                depth=2,
-                num_heads=bottleneck_num_heads,  # 24
-                window_size=7,
-                mlp_ratio=4.0,
-                qkv_bias=True,
-                drop_path=0.1,
-                norm_layer=nn.LayerNorm,
-                downsample=None,
-                use_checkpoint=False
-            )
-        else:
-            self.bottleneck_layer = None
-            self.token_projection = None
-            self.feature_projection = None
-        
-        # Optional: Cross-Attention Bottleneck
-        if use_cross_attn:
-            self.cross_attn = CrossAttentionBottleneck(
-                decoder_dim=decoder_channels[3],
-                encoder_dim=encoder_channels[3],
-                num_heads=8
-            )
-        else:
-            self.cross_attn = None
-        
-        # Optional: CBAM for bottleneck
-        if use_cbam:
-            self.bottleneck_cbam = ImprovedCBAM(decoder_channels[3])
-        else:
-            self.bottleneck_cbam = None
-        
-        # Optional: Positional Embeddings
-        if use_pos_embed:
-            self.pos_embed = PositionalEmbedding2D(
-                decoder_channels[3], img_size // 32, img_size // 32
-            )
-        else:
-            self.pos_embed = None
-        
-        # Decoder stages
-        self.decoder1 = nn.Sequential(
-            self._create_decoder_block(decoder_channels[3], decoder_channels[2]),
-            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
-        )
-        
-        if use_smart_skip:
-            self.skip1 = ImprovedSmartSkipConnection(
-                encoder_channels=decoder_channels[3],  # p4 (e4) → decoder1
-                decoder_channels=decoder_channels[2],
-                fusion_type='concat'
-            )
-        else:
-            self.skip1 = SimpleSkipConnection(
-                encoder_channels=decoder_channels[3],  # p4 (e4) → decoder1
-                decoder_channels=decoder_channels[2],
-                use_groupnorm=use_groupnorm
-            )
-        
-        self.decoder2 = nn.Sequential(
-            self._create_decoder_block(decoder_channels[2], decoder_channels[1]),
-            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
-        )
-        
-        if use_smart_skip:
-            self.skip2 = ImprovedSmartSkipConnection(
-                encoder_channels=decoder_channels[2],  # p3 (e3) → decoder2
-                decoder_channels=decoder_channels[1],
-                fusion_type='concat'
-            )
-        else:
-            self.skip2 = SimpleSkipConnection(
-                encoder_channels=decoder_channels[2],  # p3 (e3) → decoder2
-                decoder_channels=decoder_channels[1],
-                use_groupnorm=use_groupnorm
-            )
-        
-        self.decoder3 = nn.Sequential(
-            self._create_decoder_block(decoder_channels[1], decoder_channels[0]),
-            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
-        )
-        
-        if use_smart_skip:
-            self.skip3 = ImprovedSmartSkipConnection(
-                encoder_channels=decoder_channels[1],  # p2 (e2) → decoder3
-                decoder_channels=decoder_channels[0],
-                fusion_type='concat'
-            )
-        else:
-            self.skip3 = SimpleSkipConnection(
-                encoder_channels=decoder_channels[1],  # p2 (e2) → decoder3
-                decoder_channels=decoder_channels[0],
-                use_groupnorm=use_groupnorm
-            )
-        
-        # Skip connection for decoder4: e1 (p1) → decoder4
-        if use_smart_skip:
-            self.skip4 = ImprovedSmartSkipConnection(
-                encoder_channels=decoder_channels[0],  # p1 (e1) → decoder4
-                decoder_channels=64,  # decoder4 output is 64 channels
-                fusion_type='concat'
-            )
-        else:
-            self.skip4 = SimpleSkipConnection(
-                encoder_channels=decoder_channels[0],  # p1 (e1) → decoder4
-                decoder_channels=64,  # decoder4 output is 64 channels
-                use_groupnorm=use_groupnorm
-            )
-        
-        self.decoder4 = nn.Sequential(
-            nn.Conv2d(decoder_channels[0], 64, 3, padding=1, bias=False),
-            self._get_norm_layer(64),
-            nn.ReLU(inplace=True),
-            nn.Upsample(scale_factor=4, mode='bilinear', align_corners=False)
-        )
-        
-        # Segmentation head
-        self.seg_head = nn.Sequential(
-            nn.Conv2d(64, 64, 3, padding=1, bias=False),
-            self._get_norm_layer(64),
-            nn.ReLU(inplace=True),
-            nn.Dropout2d(0.1),
-            nn.Conv2d(64, num_classes, 1)
-        )
-        
-        # Auxiliary heads for deep supervision (MSAGHNet-style: simple OutConv, 3x3 conv)
-        # Outputs at native resolutions (NO upsampling) - matching Network model multi-resolution approach
-        if use_deep_supervision:
-            self.aux_heads = nn.ModuleList([
-                nn.Conv2d(decoder_channels[0], num_classes, 3, padding=1),  # Stage 1: H/16, 256 channels
-                nn.Conv2d(decoder_channels[1], num_classes, 3, padding=1),  # Stage 2: H/8, 128 channels
-                nn.Conv2d(decoder_channels[2], num_classes, 3, padding=1),  # Stage 3: H/4, 64 channels
-            ])
-        else:
-            self.aux_heads = None
-    
-    def _get_norm_layer(self, channels):
-        """Get normalization layer based on flag."""
-        if self.use_groupnorm:
-            return get_norm_layer(channels, 'group')
-        else:
-            return nn.BatchNorm2d(channels)
-    
-    def _create_decoder_block(self, in_channels, out_channels):
-        """Create decoder block with optional CBAM."""
-        block = SimpleDecoderBlock(
-            in_channels, 
-            out_channels, 
-            use_batchnorm=not self.use_groupnorm,
-            use_groupnorm=self.use_groupnorm
-        )
-        
-        if self.use_cbam:
-            cbam = ImprovedCBAM(out_channels)
-            return nn.Sequential(block, cbam)
-        else:
-            return block
-    
-    def forward(self, encoder_features, encoder_tokens=None):
-        f1, f2, f3, f4 = encoder_features
-        
-        p1 = self.encoder_projections[0](f1)
-        p2 = self.encoder_projections[1](f2)
-        p3 = self.encoder_projections[2](f3)
-        p4 = self.encoder_projections[3](f4)
-        
-        if self.use_multiscale_agg:
-            # If MSA enabled: bottleneck receives input ONLY from MSA output (not MSA + p4)
-            bottleneck_feat = self.multiscale_agg([f1, f2, f3, f4])
-            if bottleneck_feat.shape[2:] != p4.shape[2:]:
-                bottleneck_feat = F.interpolate(bottleneck_feat, size=p4.shape[2:], 
-                                              mode='bilinear', align_corners=False)
-            x = bottleneck_feat  # MSA output ONLY (no addition with p4)
-        else:
-            # If MSA disabled: bottleneck receives input ONLY from e4 (p4)
-            x = p4
-        
-        # Bottleneck: 2 Swin blocks
-        # If MSA enabled: bottleneck receives input ONLY from MSA output (convert to tokens)
-        # If MSA disabled: bottleneck receives input from e4 (use encoder_tokens if available, else p4)
-        if self.use_bottleneck_swin:
-            if self.use_multiscale_agg:
-                # MSA enabled: use MSA output (x) - convert feature maps to tokens
-                # x is MSA output at decoder_dim (32), need to project to encoder_dim (768) for token processing
-                B, C, H, W = x.shape
-                encoder_dim = self.encoder_channels[3]  # 768
-                
-                # Project MSA output to encoder dimension for bottleneck token processing
-                if C != encoder_dim:
-                    x = self.msa_to_encoder_proj(x)  # (B, 768, 7, 7)
-                
-                # Convert feature maps to tokens
-                x_tokens = x.flatten(2).permute(0, 2, 1)  # (B, 49, 768)
-                x_tokens = self.bottleneck_layer(x_tokens)  # (B, 49, 768)
-                x = x_tokens.transpose(1, 2).view(B, encoder_dim, H, W)  # (B, 768, 7, 7)
-                
-                # Project from encoder dimension (768) to decoder dimension (32)
-                x = self.feature_projection(x)  # (B, 32, 7, 7)
-            elif encoder_tokens is not None:
-                # MSA disabled AND encoder_tokens available: use encoder_tokens directly
-                stage4_tokens = encoder_tokens  # (B, 49, 768)
-                x_tokens = self.bottleneck_layer(stage4_tokens)  # (B, 49, 768)
-                
-                # Convert tokens back to feature maps
-                B, L, C = x_tokens.shape
-                H = W = int(L ** 0.5)  # H = W = 7
-                x = x_tokens.transpose(1, 2).view(B, C, H, W)  # (B, 768, 7, 7)
-                
-                # Project from encoder dimension (768) to decoder dimension (32)
-                x = self.feature_projection(x)  # (B, 32, 7, 7)
-            else:
-                # MSA disabled AND no encoder_tokens: use p4, convert to tokens
-                B, C, H, W = x.shape  # x is p4 at decoder_dim (32)
-                encoder_dim = self.encoder_channels[3]  # 768
-                
-                # Project p4 to encoder dimension for token processing
-                if C != encoder_dim:
-                    x = self.p4_to_encoder_proj(x)  # (B, 768, 7, 7)
-                
-                # Convert feature maps to tokens
-                x_tokens = x.flatten(2).permute(0, 2, 1)  # (B, 49, 768)
-                x_tokens = self.bottleneck_layer(x_tokens)  # (B, 49, 768)
-                x = x_tokens.transpose(1, 2).view(B, encoder_dim, H, W)  # (B, 768, 7, 7)
-                
-                # Project from encoder dimension (768) to decoder dimension (32)
-                x = self.feature_projection(x)  # (B, 32, 7, 7)
-        
-        if self.bottleneck_cbam is not None:
-            x = self.bottleneck_cbam(x)
-        
-        if self.pos_embed is not None:
-            x = self.pos_embed(x)
-        
-        if self.use_cross_attn and encoder_tokens is not None:
-            x = self.cross_attn(x, encoder_tokens)
-        
-        aux_outputs = [] if self.use_deep_supervision else None
-        
-        # Stage 1: H/32 -> H/16
-        x = self.decoder1(x)
-        x = self.skip1(p4, x)  # e4 (p4) → decoder1
-        if self.use_deep_supervision:
-            # Output at native resolution (H/16) - NO upsampling (multi-resolution deep supervision)
-            aux_out1 = self.aux_heads[0](x)  # [B, num_classes, H/16, W/16]
-            aux_outputs.append(aux_out1)
-        
-        # Stage 2: H/16 -> H/8
-        x = self.decoder2(x)
-        x = self.skip2(p3, x)  # e3 (p3) → decoder2
-        if self.use_deep_supervision:
-            # Output at native resolution (H/8) - NO upsampling (multi-resolution deep supervision)
-            aux_out2 = self.aux_heads[1](x)  # [B, num_classes, H/8, W/8]
-            aux_outputs.append(aux_out2)
-        
-        # Stage 3: H/8 -> H/4
-        x = self.decoder3(x)
-        x = self.skip3(p2, x)  # e2 (p2) → decoder3
-        if self.use_deep_supervision:
-            # Output at native resolution (H/4) - NO upsampling (multi-resolution deep supervision)
-            aux_out3 = self.aux_heads[2](x)  # [B, num_classes, H/4, W/4]
-            aux_outputs.append(aux_out3)
-        
-        # Stage 4: H/4 -> H
-        x = self.decoder4(x)
-        x = self.skip4(p1, x)  # e1 (p1) → decoder4
-        main_output = self.seg_head(x)
-        
-        if self.use_deep_supervision:
-            return main_output, aux_outputs
-        else:
-            return main_output
-    
-    def get_model_info(self):
-        """Get model information."""
-        return {
-            'decoder_type': 'BaselineHybrid2',
-            'encoder_channels': self.encoder_channels,
-            'decoder_channels': self.decoder_channels,
-            'num_classes': self.num_classes,
-            'efficientnet_variant': self.efficientnet_variant,
-            'use_deep_supervision': self.use_deep_supervision,
-            'use_cbam': self.use_cbam,
-            'use_smart_skip': self.use_smart_skip,
-            'use_cross_attn': self.use_cross_attn,
-            'use_multiscale_agg': self.use_multiscale_agg,
-            'use_groupnorm': self.use_groupnorm,
-            'use_pos_embed': self.use_pos_embed,
-            'use_bottleneck_swin': self.use_bottleneck_swin,
-            'total_params': sum(p.numel() for p in self.parameters()),
-            'trainable_params': sum(p.numel() for p in self.parameters() if p.requires_grad)
-        }
-
-
-# ============================================================================
-# SIMPLE DECODER (Baseline CNN Decoder with Flag-Controlled Enhancements)
-# ============================================================================
-
-class SimpleDecoder(nn.Module):
-    """
-    Simple CNN Decoder for Hybrid2 model.
-    
-    All enhancements are controlled by flags:
-    - use_deep_supervision: Deep supervision (auxiliary outputs)
-    - use_cbam: CBAM attention modules
-    - use_smart_skip: Smart skip connections (attention-based)
-    - use_cross_attn: Cross-attention bottleneck
-    - use_multiscale_agg: Multi-scale aggregation
-    - use_groupnorm: GroupNorm (default) or BatchNorm
-    - use_pos_embed: Positional embeddings
-    
-    Architecture: Simple CNN decoder (can be replaced with ResNet50 or other backbones)
-    """
-    
-    def __init__(self, encoder_channels, num_classes=6, 
-                 efficientnet_variant='b4',
-                 use_deep_supervision=False, use_cbam=False, 
-                 use_smart_skip=False, use_cross_attn=False,
-                 use_multiscale_agg=False, use_groupnorm=True,
-                 use_pos_embed=True,
-                 use_bottleneck_swin=True,
-                 img_size=224):
-        super().__init__()
-        
-        self.num_classes = num_classes
-        self.encoder_channels = encoder_channels
-        self.efficientnet_variant = efficientnet_variant
-        self.use_deep_supervision = use_deep_supervision
-        self.use_cbam = use_cbam
-        self.use_smart_skip = use_smart_skip
-        self.use_cross_attn = use_cross_attn
-        self.use_multiscale_agg = use_multiscale_agg
-        self.use_groupnorm = use_groupnorm
-        self.use_pos_embed = use_pos_embed
-        self.use_bottleneck_swin = use_bottleneck_swin
-        self.img_size = img_size
-        
-        if efficientnet_variant == 'b0':
-            decoder_channels = [128, 64, 32, 16]
-        elif efficientnet_variant == 'b4':
-            decoder_channels = [256, 128, 64, 32]
-        else:
-            raise ValueError(f"Unsupported EfficientNet variant: {efficientnet_variant}")
-        
-        self.decoder_channels = decoder_channels
-        
-        print("=" * 80)
-        print(" SIMPLE DECODER (Flag-Controlled Enhancements)")
-        print("=" * 80)
-        print(f"  - EfficientNet Variant: {efficientnet_variant}")
-        print(f"  - Decoder Channels: {decoder_channels}")
-        print(f"  - Bottleneck Swin Blocks: {use_bottleneck_swin}")
-        print(f"\n Enhancement Flags:")
-        print(f"  - Deep Supervision: {use_deep_supervision}")
-        print(f"  - CBAM Attention: {use_cbam}")
-        print(f"  - Smart Skip Connections: {use_smart_skip}")
-        print(f"  - Cross-Attention: {use_cross_attn}")
-        print(f"  - Multi-Scale Aggregation: {use_multiscale_agg}")
-        print(f"  - GroupNorm: {use_groupnorm} (else BatchNorm)")
-        print(f"  - Positional Embeddings: {use_pos_embed}")
-        print("=" * 80)
-        
-        # Feature projections
-        self.encoder_projections = nn.ModuleList([
-            nn.Sequential(
-                nn.Conv2d(enc_ch, dec_ch, 1, bias=False),
-                self._get_norm_layer(dec_ch),
-                nn.ReLU(inplace=True)
-            )
-            for enc_ch, dec_ch in zip(encoder_channels, decoder_channels)
-        ])
-        
-        # Multi-scale aggregation (optional)
-        if use_multiscale_agg:
-            self.multiscale_agg = MultiScaleAggregation(
-                encoder_channels_list=encoder_channels,
-                out_channels=decoder_channels[3],
-                target_size=None
-            )
-        else:
-            self.multiscale_agg = None
-        
-        # Bottleneck: 2 Swin blocks (baseline)
-        if use_bottleneck_swin:
-            bottleneck_resolution = (img_size // 32, img_size // 32)
-            # Use encoder dimension (768) instead of decoder dimension (32)
-            encoder_dim = encoder_channels[3]  # 768
-            bottleneck_dim = encoder_dim  # 768 (match encoder dimension)
-            
-            # Choose num_heads for 768 dimension (should be 24, matching encoder Stage 4)
-            if bottleneck_dim == 768:
-                bottleneck_num_heads = 24  # 768 / 24 = 32 per head (matches encoder Stage 4)
-            elif bottleneck_dim % 24 == 0:
-                bottleneck_num_heads = 24
-            elif bottleneck_dim % 16 == 0:
-                bottleneck_num_heads = 16
-            elif bottleneck_dim % 8 == 0:
-                bottleneck_num_heads = 8
-            else:
-                bottleneck_num_heads = 8  # Default fallback
-            
-            # No token projection needed - use encoder dimension directly
-            self.token_projection = None
-            
-            # Feature map projection: project from bottleneck output (768) to decoder input (32)
-            decoder_dim = decoder_channels[3]  # 32
-            self.feature_projection = nn.Sequential(
-                nn.Conv2d(encoder_dim, decoder_dim, 1, bias=False),
-                self._get_norm_layer(decoder_dim),
-                nn.ReLU(inplace=True)
-            )
-            
-            # Projection layers for MSA/p4 to encoder dimension (for token processing)
-            # Used when MSA is enabled or when encoder_tokens not available
-            self.msa_to_encoder_proj = nn.Sequential(
-                nn.Conv2d(decoder_dim, encoder_dim, 1, bias=False),
-                self._get_norm_layer(encoder_dim),
-                nn.ReLU(inplace=True)
-            )
-            self.p4_to_encoder_proj = self.msa_to_encoder_proj  # Same projection for p4
-            
-            self.bottleneck_layer = BasicLayer(
-                dim=bottleneck_dim,  # 768
-                input_resolution=bottleneck_resolution,
-                depth=2,
-                num_heads=bottleneck_num_heads,  # 24
-                window_size=7,
-                mlp_ratio=4.0,
-                qkv_bias=True,
-                drop_path=0.1,
-                norm_layer=nn.LayerNorm,
-                downsample=None,
-                use_checkpoint=False
-            )
-        else:
-            self.bottleneck_layer = None
-            self.token_projection = None
-            self.feature_projection = None
-        
-        # Optional: Cross-Attention Bottleneck
-        if use_cross_attn:
-            self.cross_attn = CrossAttentionBottleneck(
-                decoder_dim=decoder_channels[3],
-                encoder_dim=encoder_channels[3],
-                num_heads=8
-            )
-        else:
-            self.cross_attn = None
-        
-        # Optional: CBAM for bottleneck
-        if use_cbam:
-            self.bottleneck_cbam = ImprovedCBAM(decoder_channels[3])
-        else:
-            self.bottleneck_cbam = None
-        
-        # Optional: Positional Embeddings
-        if use_pos_embed:
-            self.pos_embed = PositionalEmbedding2D(
-                decoder_channels[3], img_size // 32, img_size // 32
-            )
-        else:
-            self.pos_embed = None
-        
-        # Decoder stages
-        self.decoder1 = nn.Sequential(
-            self._create_decoder_block(decoder_channels[3], decoder_channels[2]),
-            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
-        )
-        
-        if use_smart_skip:
-            self.skip1 = ImprovedSmartSkipConnection(
-                encoder_channels=decoder_channels[3],  # p4 (e4) → decoder1
-                decoder_channels=decoder_channels[2],
-                fusion_type='concat'
-            )
-        else:
-            self.skip1 = SimpleSkipConnection(
-                encoder_channels=decoder_channels[3],  # p4 (e4) → decoder1
-                decoder_channels=decoder_channels[2],
-                use_groupnorm=use_groupnorm
-            )
-        
-        self.decoder2 = nn.Sequential(
-            self._create_decoder_block(decoder_channels[2], decoder_channels[1]),
-            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
-        )
-        
-        if use_smart_skip:
-            self.skip2 = ImprovedSmartSkipConnection(
-                encoder_channels=decoder_channels[2],  # p3 (e3) → decoder2
-                decoder_channels=decoder_channels[1],
-                fusion_type='concat'
-            )
-        else:
-            self.skip2 = SimpleSkipConnection(
-                encoder_channels=decoder_channels[2],  # p3 (e3) → decoder2
-                decoder_channels=decoder_channels[1],
-                use_groupnorm=use_groupnorm
-            )
-        
-        self.decoder3 = nn.Sequential(
-            self._create_decoder_block(decoder_channels[1], decoder_channels[0]),
-            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
-        )
-        
-        if use_smart_skip:
-            self.skip3 = ImprovedSmartSkipConnection(
-                encoder_channels=decoder_channels[1],  # p2 (e2) → decoder3
-                decoder_channels=decoder_channels[0],
-                fusion_type='concat'
-            )
-        else:
-            self.skip3 = SimpleSkipConnection(
-                encoder_channels=decoder_channels[1],  # p2 (e2) → decoder3
-                decoder_channels=decoder_channels[0],
-                use_groupnorm=use_groupnorm
-            )
-        
-        # Skip connection for decoder4: e1 (p1) → decoder4
-        if use_smart_skip:
-            self.skip4 = ImprovedSmartSkipConnection(
-                encoder_channels=decoder_channels[0],  # p1 (e1) → decoder4
-                decoder_channels=64,  # decoder4 output is 64 channels
-                fusion_type='concat'
-            )
-        else:
-            self.skip4 = SimpleSkipConnection(
-                encoder_channels=decoder_channels[0],  # p1 (e1) → decoder4
-                decoder_channels=64,  # decoder4 output is 64 channels
-                use_groupnorm=use_groupnorm
-            )
-        
-        self.decoder4 = nn.Sequential(
-            nn.Conv2d(decoder_channels[0], 64, 3, padding=1, bias=False),
-            self._get_norm_layer(64),
-            nn.ReLU(inplace=True),
-            nn.Upsample(scale_factor=4, mode='bilinear', align_corners=False)
-        )
-        
-        # Segmentation head
-        self.seg_head = nn.Sequential(
-            nn.Conv2d(64, 64, 3, padding=1, bias=False),
-            self._get_norm_layer(64),
-            nn.ReLU(inplace=True),
-            nn.Dropout2d(0.1),
-            nn.Conv2d(64, num_classes, 1)
-        )
-        
-        # Auxiliary heads for deep supervision (MSAGHNet-style: simple OutConv, 3x3 conv)
-        # Outputs at native resolutions (NO upsampling) - matching Network model multi-resolution approach
-        if use_deep_supervision:
-            self.aux_heads = nn.ModuleList([
-                nn.Conv2d(decoder_channels[0], num_classes, 3, padding=1),  # Stage 1: H/16, 256 channels
-                nn.Conv2d(decoder_channels[1], num_classes, 3, padding=1),  # Stage 2: H/8, 128 channels
-                nn.Conv2d(decoder_channels[2], num_classes, 3, padding=1),  # Stage 3: H/4, 64 channels
-            ])
-        else:
-            self.aux_heads = None
-    
-    def _get_norm_layer(self, channels):
-        """Get normalization layer based on flag."""
-        if self.use_groupnorm:
-            return get_norm_layer(channels, 'group')
-        else:
-            return nn.BatchNorm2d(channels)
-    
-    def _create_decoder_block(self, in_channels, out_channels):
-        """Create decoder block with optional CBAM."""
-        block = SimpleDecoderBlock(
-            in_channels, 
-            out_channels, 
-            use_batchnorm=not self.use_groupnorm,
-            use_groupnorm=self.use_groupnorm
-        )
-        
-        if self.use_cbam:
-            cbam = ImprovedCBAM(out_channels)
-            return nn.Sequential(block, cbam)
-        else:
-            return block
-    
-    def forward(self, encoder_features, encoder_tokens=None):
-        f1, f2, f3, f4 = encoder_features
-        
-        p1 = self.encoder_projections[0](f1)
-        p2 = self.encoder_projections[1](f2)
-        p3 = self.encoder_projections[2](f3)
-        p4 = self.encoder_projections[3](f4)
-        
-        if self.use_multiscale_agg:
-            # If MSA enabled: bottleneck receives input ONLY from MSA output (not MSA + p4)
-            bottleneck_feat = self.multiscale_agg([f1, f2, f3, f4])
-            if bottleneck_feat.shape[2:] != p4.shape[2:]:
-                bottleneck_feat = F.interpolate(bottleneck_feat, size=p4.shape[2:], 
-                                              mode='bilinear', align_corners=False)
-            x = bottleneck_feat  # MSA output ONLY (no addition with p4)
-        else:
-            # If MSA disabled: bottleneck receives input ONLY from e4 (p4)
-            x = p4
-        
-        # Bottleneck: 2 Swin blocks
-        # If MSA enabled: bottleneck receives input ONLY from MSA output (convert to tokens)
-        # If MSA disabled: bottleneck receives input from e4 (use encoder_tokens if available, else p4)
-        if self.use_bottleneck_swin:
-            if self.use_multiscale_agg:
-                # MSA enabled: use MSA output (x) - convert feature maps to tokens
-                # x is MSA output at decoder_dim (32), need to project to encoder_dim (768) for token processing
-                B, C, H, W = x.shape
-                encoder_dim = self.encoder_channels[3]  # 768
-                
-                # Project MSA output to encoder dimension for bottleneck token processing
-                if C != encoder_dim:
-                    x = self.msa_to_encoder_proj(x)  # (B, 768, 7, 7)
-                
-                # Convert feature maps to tokens
-                x_tokens = x.flatten(2).permute(0, 2, 1)  # (B, 49, 768)
-                x_tokens = self.bottleneck_layer(x_tokens)  # (B, 49, 768)
-                x = x_tokens.transpose(1, 2).view(B, encoder_dim, H, W)  # (B, 768, 7, 7)
-                
-                # Project from encoder dimension (768) to decoder dimension (32)
-                x = self.feature_projection(x)  # (B, 32, 7, 7)
-            elif encoder_tokens is not None:
-                # MSA disabled AND encoder_tokens available: use encoder_tokens directly
-                stage4_tokens = encoder_tokens  # (B, 49, 768)
-                x_tokens = self.bottleneck_layer(stage4_tokens)  # (B, 49, 768)
-                
-                # Convert tokens back to feature maps
-                B, L, C = x_tokens.shape
-                H = W = int(L ** 0.5)  # H = W = 7
-                x = x_tokens.transpose(1, 2).view(B, C, H, W)  # (B, 768, 7, 7)
-                
-                # Project from encoder dimension (768) to decoder dimension (32)
-                x = self.feature_projection(x)  # (B, 32, 7, 7)
-            else:
-                # MSA disabled AND no encoder_tokens: use p4, convert to tokens
-                B, C, H, W = x.shape  # x is p4 at decoder_dim (32)
-                encoder_dim = self.encoder_channels[3]  # 768
-                
-                # Project p4 to encoder dimension for token processing
-                if C != encoder_dim:
-                    x = self.p4_to_encoder_proj(x)  # (B, 768, 7, 7)
-                
-                # Convert feature maps to tokens
-                x_tokens = x.flatten(2).permute(0, 2, 1)  # (B, 49, 768)
-                x_tokens = self.bottleneck_layer(x_tokens)  # (B, 49, 768)
-                x = x_tokens.transpose(1, 2).view(B, encoder_dim, H, W)  # (B, 768, 7, 7)
-                
-                # Project from encoder dimension (768) to decoder dimension (32)
-                x = self.feature_projection(x)  # (B, 32, 7, 7)
-        
-        if self.bottleneck_cbam is not None:
-            x = self.bottleneck_cbam(x)
-        
-        if self.pos_embed is not None:
-            x = self.pos_embed(x)
-        
-        if self.use_cross_attn and encoder_tokens is not None:
-            x = self.cross_attn(x, encoder_tokens)
-        
-        aux_outputs = [] if self.use_deep_supervision else None
-        
-        # Stage 1: H/32 -> H/16
-        x = self.decoder1(x)
-        x = self.skip1(p4, x)  # e4 (p4) → decoder1
-        if self.use_deep_supervision:
-            # Output at native resolution (H/16) - NO upsampling (multi-resolution deep supervision)
-            aux_out1 = self.aux_heads[0](x)  # [B, num_classes, H/16, W/16]
-            aux_outputs.append(aux_out1)
-        
-        # Stage 2: H/16 -> H/8
-        x = self.decoder2(x)
-        x = self.skip2(p3, x)  # e3 (p3) → decoder2
-        if self.use_deep_supervision:
-            # Output at native resolution (H/8) - NO upsampling (multi-resolution deep supervision)
-            aux_out2 = self.aux_heads[1](x)  # [B, num_classes, H/8, W/8]
-            aux_outputs.append(aux_out2)
-        
-        # Stage 3: H/8 -> H/4
-        x = self.decoder3(x)
-        x = self.skip3(p2, x)  # e2 (p2) → decoder3
-        if self.use_deep_supervision:
-            # Output at native resolution (H/4) - NO upsampling (multi-resolution deep supervision)
-            aux_out3 = self.aux_heads[2](x)  # [B, num_classes, H/4, W/4]
-            aux_outputs.append(aux_out3)
-        
-        # Stage 4: H/4 -> H
-        x = self.decoder4(x)
-        x = self.skip4(p1, x)  # e1 (p1) → decoder4
-        main_output = self.seg_head(x)
-        
-        if self.use_deep_supervision:
-            return main_output, aux_outputs
-        else:
-            return main_output
-    
-    def get_model_info(self):
-        """Get model information."""
-        return {
-            'decoder_type': 'SimpleDecoder',
-            'encoder_channels': self.encoder_channels,
-            'decoder_channels': self.decoder_channels,
-            'num_classes': self.num_classes,
-            'efficientnet_variant': self.efficientnet_variant,
-            'use_deep_supervision': self.use_deep_supervision,
-            'use_cbam': self.use_cbam,
-            'use_smart_skip': self.use_smart_skip,
-            'use_cross_attn': self.use_cross_attn,
-            'use_multiscale_agg': self.use_multiscale_agg,
-            'use_groupnorm': self.use_groupnorm,
-            'use_pos_embed': self.use_pos_embed,
-            'use_bottleneck_swin': self.use_bottleneck_swin,
-            'total_params': sum(p.numel() for p in self.parameters()),
-            'trainable_params': sum(p.numel() for p in self.parameters() if p.requires_grad)
-        }
-
-
-# ============================================================================
-# RESNET50 DECODER (ResNet50-style decoder with bottleneck blocks)
-# ============================================================================
 
 class ResNet50BottleneckBlock(nn.Module):
-    """ResNet50-style bottleneck block for decoder."""
-    
-    def __init__(self, in_channels, out_channels, stride=1, use_groupnorm=True):
+    """ResNet50-style bottleneck block: 1x1 reduce, 3x3, 1x1 expand (x4)."""
+
+    expansion = 4
+
+    def __init__(self, in_channels, base_channels, use_groupnorm=True):
         super().__init__()
-        self.expansion = 4  # ResNet50 expansion factor
-        
-        # 1x1 conv to reduce channels
-        self.conv1 = nn.Conv2d(in_channels, out_channels, 1, bias=False)
-        self.bn1 = get_norm_layer(out_channels, 'group' if use_groupnorm else 'batch')
-        
-        # 3x3 conv
-        self.conv2 = nn.Conv2d(out_channels, out_channels, 3, padding=1, stride=stride, bias=False)
-        self.bn2 = get_norm_layer(out_channels, 'group' if use_groupnorm else 'batch')
-        
-        # 1x1 conv to expand channels
-        self.conv3 = nn.Conv2d(out_channels, out_channels * self.expansion, 1, bias=False)
-        self.bn3 = get_norm_layer(out_channels * self.expansion, 'group' if use_groupnorm else 'batch')
-        
+        norm_type = 'group' if use_groupnorm else 'batch'
+        out_channels = base_channels * self.expansion
+
+        self.conv1 = nn.Conv2d(in_channels, base_channels, 1, bias=False)
+        self.bn1 = get_norm_layer(base_channels, norm_type)
+        self.conv2 = nn.Conv2d(base_channels, base_channels, 3, padding=1, bias=False)
+        self.bn2 = get_norm_layer(base_channels, norm_type)
+        self.conv3 = nn.Conv2d(base_channels, out_channels, 1, bias=False)
+        self.bn3 = get_norm_layer(out_channels, norm_type)
         self.relu = nn.ReLU(inplace=True)
-        
-        # Shortcut connection
-        self.shortcut = nn.Sequential()
-        if stride != 1 or in_channels != out_channels * self.expansion:
+
+        self.shortcut = nn.Identity()
+        if in_channels != out_channels:
             self.shortcut = nn.Sequential(
-                nn.Conv2d(in_channels, out_channels * self.expansion, 1, stride=stride, bias=False),
-                get_norm_layer(out_channels * self.expansion, 'group' if use_groupnorm else 'batch')
+                nn.Conv2d(in_channels, out_channels, 1, bias=False),
+                get_norm_layer(out_channels, norm_type)
             )
-    
+
     def forward(self, x):
-        identity = x
-        
-        out = self.conv1(x)
-        out = self.bn1(out)
-        out = self.relu(out)
-        
-        out = self.conv2(out)
-        out = self.bn2(out)
-        out = self.relu(out)
-        
-        out = self.conv3(out)
-        out = self.bn3(out)
-        
-        out += self.shortcut(identity)
-        out = self.relu(out)
-        
-        return out
+        out = self.relu(self.bn1(self.conv1(x)))
+        out = self.relu(self.bn2(self.conv2(out)))
+        out = self.bn3(self.conv3(out))
+        return self.relu(out + self.shortcut(x))
 
-
-class ResNet50Decoder(nn.Module):
-    """
-    ResNet50-style Decoder for Hybrid2 model.
-    
-    Uses ResNet50 bottleneck blocks with residual connections.
-    All enhancements are controlled by flags (same as SimpleDecoder).
-    """
-    
-    def __init__(self, encoder_channels, num_classes=6,
-                 use_deep_supervision=False, use_cbam=False,
-                 use_smart_skip=False, use_cross_attn=False,
-                 use_multiscale_agg=False, use_groupnorm=True,
-                 use_pos_embed=True,
-                 use_bottleneck_swin=True,
-                 img_size=224):
-        super().__init__()
-        
-        self.num_classes = num_classes
-        self.encoder_channels = encoder_channels
-        self.use_deep_supervision = use_deep_supervision
-        self.use_cbam = use_cbam
-        self.use_smart_skip = use_smart_skip
-        self.use_cross_attn = use_cross_attn
-        self.use_multiscale_agg = use_multiscale_agg
-        self.use_groupnorm = use_groupnorm
-        self.use_pos_embed = use_pos_embed
-        self.use_bottleneck_swin = use_bottleneck_swin
-        self.img_size = img_size
-        
-        # ResNet50 decoder channels: [512, 256, 128, 64] (expansion factor 4)
-        decoder_channels = [512, 256, 128, 64]
-        self.decoder_channels = decoder_channels
-        
-        print("=" * 80)
-        print(" RESNET50 DECODER (Flag-Controlled Enhancements)")
-        print("=" * 80)
-        print(f"  - Decoder Channels: {decoder_channels}")
-        print(f"  - Bottleneck Swin Blocks: {use_bottleneck_swin}")
-        print(f"\n Enhancement Flags:")
-        print(f"  - Deep Supervision: {use_deep_supervision}")
-        print(f"  - CBAM Attention: {use_cbam}")
-        print(f"  - Smart Skip Connections: {use_smart_skip}")
-        print(f"  - Cross-Attention: {use_cross_attn}")
-        print(f"  - Multi-Scale Aggregation: {use_multiscale_agg}")
-        print(f"  - GroupNorm: {use_groupnorm} (else BatchNorm)")
-        print(f"  - Positional Embeddings: {use_pos_embed}")
-        print("=" * 80)
-        
-        # Feature projections
-        self.encoder_projections = nn.ModuleList([
-            nn.Sequential(
-                nn.Conv2d(enc_ch, dec_ch, 1, bias=False),
-                self._get_norm_layer(dec_ch),
-                nn.ReLU(inplace=True)
-            )
-            for enc_ch, dec_ch in zip(encoder_channels, decoder_channels)
-        ])
-        
-        # Multi-scale aggregation (optional)
-        if use_multiscale_agg:
-            self.multiscale_agg = MultiScaleAggregation(
-                encoder_channels_list=encoder_channels,
-                out_channels=decoder_channels[3],
-                target_size=None
-            )
-        else:
-            self.multiscale_agg = None
-        
-        # Bottleneck: 2 Swin blocks (same as SimpleDecoder)
-        if use_bottleneck_swin:
-            bottleneck_resolution = (img_size // 32, img_size // 32)
-            encoder_dim = encoder_channels[3]  # 768
-            bottleneck_dim = encoder_dim  # 768
-            
-            if bottleneck_dim == 768:
-                bottleneck_num_heads = 24
-            elif bottleneck_dim % 24 == 0:
-                bottleneck_num_heads = 24
-            elif bottleneck_dim % 16 == 0:
-                bottleneck_num_heads = 16
-            elif bottleneck_dim % 8 == 0:
-                bottleneck_num_heads = 8
-            else:
-                bottleneck_num_heads = 8
-            
-            self.token_projection = None
-            
-            decoder_dim = decoder_channels[3]  # 64
-            self.feature_projection = nn.Sequential(
-                nn.Conv2d(encoder_dim, decoder_dim, 1, bias=False),
-                self._get_norm_layer(decoder_dim),
-                nn.ReLU(inplace=True)
-            )
-            
-            # Projection layers for MSA/p4 to encoder dimension (for token processing)
-            # Used when MSA is enabled or when encoder_tokens not available
-            self.msa_to_encoder_proj = nn.Sequential(
-                nn.Conv2d(decoder_dim, encoder_dim, 1, bias=False),
-                self._get_norm_layer(encoder_dim),
-                nn.ReLU(inplace=True)
-            )
-            self.p4_to_encoder_proj = self.msa_to_encoder_proj  # Same projection for p4
-            
-            self.bottleneck_layer = BasicLayer(
-                dim=bottleneck_dim,
-                input_resolution=bottleneck_resolution,
-                depth=2,
-                num_heads=bottleneck_num_heads,
-                window_size=7,
-                mlp_ratio=4.0,
-                qkv_bias=True,
-                drop_path=0.1,
-                norm_layer=nn.LayerNorm,
-                downsample=None,
-                use_checkpoint=False
-            )
-        else:
-            self.bottleneck_layer = None
-            self.token_projection = None
-            self.feature_projection = None
-        
-        # Optional: Cross-Attention Bottleneck
-        if use_cross_attn:
-            self.cross_attn = CrossAttentionBottleneck(
-                decoder_dim=decoder_channels[3],
-                encoder_dim=encoder_channels[3],
-                num_heads=8
-            )
-        else:
-            self.cross_attn = None
-        
-        # Optional: CBAM for bottleneck
-        if use_cbam:
-            self.bottleneck_cbam = ImprovedCBAM(decoder_channels[3])
-        else:
-            self.bottleneck_cbam = None
-        
-        # Optional: Positional Embeddings
-        if use_pos_embed:
-            self.pos_embed = PositionalEmbedding2D(
-                decoder_channels[3], img_size // 32, img_size // 32
-            )
-        else:
-            self.pos_embed = None
-        
-        # Decoder stages with ResNet50 bottleneck blocks
-        self.decoder1 = nn.Sequential(
-            ResNet50BottleneckBlock(decoder_channels[3], decoder_channels[3] // 4, use_groupnorm=use_groupnorm),
-            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
-        )
-        
-        if use_smart_skip:
-            self.skip1 = ImprovedSmartSkipConnection(
-                encoder_channels=decoder_channels[3],  # p4 (e4) → decoder1
-                decoder_channels=decoder_channels[2],
-                fusion_type='concat'
-            )
-        else:
-            self.skip1 = SimpleSkipConnection(
-                encoder_channels=decoder_channels[3],  # p4 (e4) → decoder1
-                decoder_channels=decoder_channels[2],
-                use_groupnorm=use_groupnorm
-            )
-        
-        self.decoder2 = nn.Sequential(
-            ResNet50BottleneckBlock(decoder_channels[2], decoder_channels[2] // 4, use_groupnorm=use_groupnorm),
-            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
-        )
-        
-        if use_smart_skip:
-            self.skip2 = ImprovedSmartSkipConnection(
-                encoder_channels=decoder_channels[2],  # p3 (e3) → decoder2
-                decoder_channels=decoder_channels[1],
-                fusion_type='concat'
-            )
-        else:
-            self.skip2 = SimpleSkipConnection(
-                encoder_channels=decoder_channels[2],  # p3 (e3) → decoder2
-                decoder_channels=decoder_channels[1],
-                use_groupnorm=use_groupnorm
-            )
-        
-        self.decoder3 = nn.Sequential(
-            ResNet50BottleneckBlock(decoder_channels[1], decoder_channels[1] // 4, use_groupnorm=use_groupnorm),
-            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
-        )
-        
-        if use_smart_skip:
-            self.skip3 = ImprovedSmartSkipConnection(
-                encoder_channels=decoder_channels[1],  # p2 (e2) → decoder3
-                decoder_channels=decoder_channels[0],
-                fusion_type='concat'
-            )
-        else:
-            self.skip3 = SimpleSkipConnection(
-                encoder_channels=decoder_channels[1],  # p2 (e2) → decoder3
-                decoder_channels=decoder_channels[0],
-                use_groupnorm=use_groupnorm
-            )
-        
-        # Skip connection for decoder4: e1 (p1) → decoder4
-        if use_smart_skip:
-            self.skip4 = ImprovedSmartSkipConnection(
-                encoder_channels=decoder_channels[0],  # p1 (e1) → decoder4
-                decoder_channels=64,  # decoder4 output is 64 channels
-                fusion_type='concat'
-            )
-        else:
-            self.skip4 = SimpleSkipConnection(
-                encoder_channels=decoder_channels[0],  # p1 (e1) → decoder4
-                decoder_channels=64,  # decoder4 output is 64 channels
-                use_groupnorm=use_groupnorm
-            )
-        
-        self.decoder4 = nn.Sequential(
-            nn.Conv2d(decoder_channels[0], 64, 3, padding=1, bias=False),
-            self._get_norm_layer(64),
-            nn.ReLU(inplace=True),
-            nn.Upsample(scale_factor=4, mode='bilinear', align_corners=False)
-        )
-        
-        # Segmentation head
-        self.seg_head = nn.Sequential(
-            nn.Conv2d(64, 64, 3, padding=1, bias=False),
-            self._get_norm_layer(64),
-            nn.ReLU(inplace=True),
-            nn.Dropout2d(0.1),
-            nn.Conv2d(64, num_classes, 1)
-        )
-        
-        # Auxiliary heads for deep supervision (MSAGHNet-style: simple OutConv, 3x3 conv)
-        # Outputs at native resolutions (NO upsampling) - matching Network model multi-resolution approach
-        if use_deep_supervision:
-            self.aux_heads = nn.ModuleList([
-                nn.Conv2d(decoder_channels[0], num_classes, 3, padding=1),  # Stage 1: H/16, 256 channels
-                nn.Conv2d(decoder_channels[1], num_classes, 3, padding=1),  # Stage 2: H/8, 128 channels
-                nn.Conv2d(decoder_channels[2], num_classes, 3, padding=1),  # Stage 3: H/4, 64 channels
-            ])
-        else:
-            self.aux_heads = None
-    
-    def _get_norm_layer(self, channels):
-        """Get normalization layer based on flag."""
-        if self.use_groupnorm:
-            return get_norm_layer(channels, 'group')
-        else:
-            return nn.BatchNorm2d(channels)
-    
-    def forward(self, encoder_features, encoder_tokens=None):
-        f1, f2, f3, f4 = encoder_features
-        
-        p1 = self.encoder_projections[0](f1)
-        p2 = self.encoder_projections[1](f2)
-        p3 = self.encoder_projections[2](f3)
-        p4 = self.encoder_projections[3](f4)
-        
-        if self.use_multiscale_agg:
-            bottleneck_feat = self.multiscale_agg([f1, f2, f3, f4])
-            if bottleneck_feat.shape[2:] != p4.shape[2:]:
-                bottleneck_feat = F.interpolate(bottleneck_feat, size=p4.shape[2:],
-                                              mode='bilinear', align_corners=False)
-            x = bottleneck_feat + p4
-        else:
-            x = p4
-        
-        # Bottleneck: 2 Swin blocks
-        if self.use_bottleneck_swin:
-            if encoder_tokens is not None:
-                stage4_tokens = encoder_tokens
-                x_tokens = self.bottleneck_layer(stage4_tokens)
-                B, L, C = x_tokens.shape
-                H = W = int(L ** 0.5)
-                x = x_tokens.transpose(1, 2).view(B, C, H, W)
-                x = self.feature_projection(x)
-            else:
-                B, C, H, W = x.shape
-                x_tokens = x.flatten(2).permute(0, 2, 1)
-                x_tokens = self.bottleneck_layer(x_tokens)
-                x = x_tokens.permute(0, 2, 1).reshape(B, C, H, W)
-                if self.feature_projection is not None and C != self.decoder_channels[3]:
-                    x = self.feature_projection(x)
-        
-        if self.bottleneck_cbam is not None:
-            x = self.bottleneck_cbam(x)
-        
-        if self.pos_embed is not None:
-            x = self.pos_embed(x)
-        
-        if self.use_cross_attn and encoder_tokens is not None:
-            x = self.cross_attn(x, encoder_tokens)
-        
-        aux_outputs = [] if self.use_deep_supervision else None
-        
-        # Stage 1: H/32 -> H/16
-        x = self.decoder1(x)
-        x = self.skip1(p4, x)  # e4 (p4) → decoder1
-        if self.use_deep_supervision:
-            # Output at native resolution (H/16) - NO upsampling (multi-resolution deep supervision)
-            aux_out1 = self.aux_heads[0](x)  # [B, num_classes, H/16, W/16]
-            aux_outputs.append(aux_out1)
-        
-        # Stage 2: H/16 -> H/8
-        x = self.decoder2(x)
-        x = self.skip2(p3, x)  # e3 (p3) → decoder2
-        if self.use_deep_supervision:
-            # Output at native resolution (H/8) - NO upsampling (multi-resolution deep supervision)
-            aux_out2 = self.aux_heads[1](x)  # [B, num_classes, H/8, W/8]
-            aux_outputs.append(aux_out2)
-        
-        # Stage 3: H/8 -> H/4
-        x = self.decoder3(x)
-        x = self.skip3(p2, x)  # e2 (p2) → decoder3
-        if self.use_deep_supervision:
-            # Output at native resolution (H/4) - NO upsampling (multi-resolution deep supervision)
-            aux_out3 = self.aux_heads[2](x)  # [B, num_classes, H/4, W/4]
-            aux_outputs.append(aux_out3)
-        
-        # Stage 4: H/4 -> H
-        x = self.decoder4(x)
-        x = self.skip4(p1, x)  # e1 (p1) → decoder4
-        main_output = self.seg_head(x)
-        
-        if self.use_deep_supervision:
-            return main_output, aux_outputs
-        else:
-            return main_output
-    
-    def get_model_info(self):
-        """Get model information."""
-        return {
-            'decoder_type': 'ResNet50Decoder',
-            'encoder_channels': self.encoder_channels,
-            'decoder_channels': self.decoder_channels,
-            'num_classes': self.num_classes,
-            'use_deep_supervision': self.use_deep_supervision,
-            'use_cbam': self.use_cbam,
-            'use_smart_skip': self.use_smart_skip,
-            'use_cross_attn': self.use_cross_attn,
-            'use_multiscale_agg': self.use_multiscale_agg,
-            'use_groupnorm': self.use_groupnorm,
-            'use_pos_embed': self.use_pos_embed,
-            'use_bottleneck_swin': self.use_bottleneck_swin,
-            'total_params': sum(p.numel() for p in self.parameters()),
-            'trainable_params': sum(p.numel() for p in self.parameters() if p.requires_grad)
-        }
-
-
-# ============================================================================
-# EFFICIENTNET-B4 DECODER (Real MBConv Blocks from timm)
-# ============================================================================
 
 class MBConvBlock(nn.Module):
     """
-    Mobile Inverted Bottleneck Convolution (MBConv) block.
-    Used in EfficientNet architectures.
-    Structure: Expand -> Depthwise -> SE -> Project
+    Mobile Inverted Bottleneck Convolution (MBConv) block, as used in EfficientNet.
+    Structure: Expand -> Depthwise -> SE -> Project, with a residual when shapes match.
     """
-    def __init__(self, in_channels, out_channels, expansion_ratio=6, 
-                 kernel_size=3, stride=1, se_ratio=0.25, use_groupnorm=False):
+
+    def __init__(self, in_channels, out_channels, expansion_ratio=6,
+                 kernel_size=3, se_ratio=0.25, use_groupnorm=True, drop_path=0.):
         super().__init__()
-        self.stride = stride
-        self.expanded_channels = int(in_channels * expansion_ratio)
-        
-        # Expansion phase (1x1 conv)
+        norm_type = 'group' if use_groupnorm else 'batch'
+        expanded = int(in_channels * expansion_ratio)
+
+        self.expand = nn.Identity()
         if expansion_ratio != 1:
-            self.expand_conv = nn.Conv2d(in_channels, self.expanded_channels, 1, bias=False)
-            if use_groupnorm:
-                self.expand_bn = get_norm_layer(self.expanded_channels, 'group')
-            else:
-                self.expand_bn = nn.BatchNorm2d(self.expanded_channels)
-            self.expand_act = nn.SiLU()  # Swish activation
-        else:
-            self.expand_conv = None
-        
-        # Depthwise convolution (3x3 or 5x5)
-        padding = (kernel_size - 1) // 2
-        self.depthwise_conv = nn.Conv2d(
-            self.expanded_channels, self.expanded_channels, 
-            kernel_size, stride=stride, padding=padding, 
-            groups=self.expanded_channels, bias=False
+            self.expand = nn.Sequential(
+                nn.Conv2d(in_channels, expanded, 1, bias=False),
+                get_norm_layer(expanded, norm_type),
+                nn.SiLU(inplace=True)
+            )
+        self.depthwise = nn.Sequential(
+            nn.Conv2d(expanded, expanded, kernel_size, padding=kernel_size // 2,
+                      groups=expanded, bias=False),
+            get_norm_layer(expanded, norm_type),
+            nn.SiLU(inplace=True)
         )
-        if use_groupnorm:
-            self.depthwise_bn = get_norm_layer(self.expanded_channels, 'group')
-        else:
-            self.depthwise_bn = nn.BatchNorm2d(self.expanded_channels)
-        self.depthwise_act = nn.SiLU()
-        
-        # Squeeze-and-Excitation (SE) module
         se_channels = max(1, int(in_channels * se_ratio))
         self.se = nn.Sequential(
             nn.AdaptiveAvgPool2d(1),
-            nn.Conv2d(self.expanded_channels, se_channels, 1),
-            nn.SiLU(),
-            nn.Conv2d(se_channels, self.expanded_channels, 1),
+            nn.Conv2d(expanded, se_channels, 1),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(se_channels, expanded, 1),
             nn.Sigmoid()
         )
-        
-        # Projection phase (1x1 conv)
-        self.project_conv = nn.Conv2d(self.expanded_channels, out_channels, 1, bias=False)
-        if use_groupnorm:
-            self.project_bn = get_norm_layer(out_channels, 'group')
-        else:
-            self.project_bn = nn.BatchNorm2d(out_channels)
-        
-        # Skip connection
-        self.use_residual = (stride == 1 and in_channels == out_channels)
-    
+        self.project = nn.Sequential(
+            nn.Conv2d(expanded, out_channels, 1, bias=False),
+            get_norm_layer(out_channels, norm_type)
+        )
+        self.use_residual = in_channels == out_channels
+        self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
+
     def forward(self, x):
-        identity = x
-        
-        # Expansion
-        if self.expand_conv is not None:
-            x = self.expand_conv(x)
-            x = self.expand_bn(x)
-            x = self.expand_act(x)
-        
-        # Depthwise
-        x = self.depthwise_conv(x)
-        x = self.depthwise_bn(x)
-        x = self.depthwise_act(x)
-        
-        # SE
-        x = x * self.se(x)
-        
-        # Projection
-        x = self.project_conv(x)
-        x = self.project_bn(x)
-        
-        # Skip connection
-        if self.use_residual:
-            x = x + identity
-        
-        return x
+        out = self.depthwise(self.expand(x))
+        out = self.project(out * self.se(out))
+        return x + self.drop_path(out) if self.use_residual else out
 
 
-class EfficientNetB4Decoder(nn.Module):
+# ============================================================================
+# DECODERS
+# ============================================================================
+
+class Hybrid2Decoder(nn.Module):
     """
-    Real EfficientNet-B4 Decoder using MBConv blocks from timm architecture.
-    Uses actual MBConv blocks (not simple Conv blocks) for decoder stages.
+    Common CNN decoder of the Hybrid2 models.
+
+    Encoder stages f1..f4 have strides 4, 8, 16 and 32.
+
+        f1..f4 -> [multi-scale aggregation] -> 2 Swin blocks -> projection
+               -> [CBAM] -> [positional embedding] -> [cross-attention]
+               -> decoder1 + f3 -> decoder2 + f2 -> decoder3 + f1
+               -> decoder4 [+ stride-2 detail] -> segmentation head
+
+    Subclasses choose the channel widths and the convolution block of a stage.
+    All flags behave identically for every subclass.
+
+    With deep supervision, forward returns ``(main, [H/16, H/8, H/4])``; the
+    auxiliary logits stay at their native resolution.
     """
-    
+
+    name = None
+    decoder_channels = None  # widths for strides 4, 8, 16, 32
+    head_channels = None     # width at strides 2 and 1
+
     def __init__(self, encoder_channels, num_classes=6,
                  use_deep_supervision=False, use_cbam=False,
                  use_smart_skip=False, use_cross_attn=False,
                  use_multiscale_agg=False, use_groupnorm=True,
                  use_pos_embed=True, use_bottleneck_swin=True,
-                 img_size=224):
+                 use_detail_branch=False, fusion_method='simple',
+                 bottleneck_num_heads=None, bottleneck_window_size=7,
+                 bottleneck_drop_path=0.1, img_size=224):
         super().__init__()
-        
+
         self.num_classes = num_classes
         self.encoder_channels = encoder_channels
         self.use_deep_supervision = use_deep_supervision
         self.use_cbam = use_cbam
-        self.use_smart_skip = use_smart_skip
         self.use_cross_attn = use_cross_attn
         self.use_multiscale_agg = use_multiscale_agg
         self.use_groupnorm = use_groupnorm
         self.use_pos_embed = use_pos_embed
         self.use_bottleneck_swin = use_bottleneck_swin
+        self.use_detail_branch = use_detail_branch
         self.img_size = img_size
-        
-        # EfficientNet-B4 decoder channels (matching encoder output scales)
-        decoder_channels = [256, 128, 64, 32]
-        self.decoder_channels = decoder_channels
-        
-        print("=" * 80)
-        print(" EFFICIENTNET-B4 DECODER (Real MBConv Blocks)")
-        print("=" * 80)
-        print(f"  - Decoder Channels: {decoder_channels}")
-        print(f"  - Using MBConv blocks (NOT simple Conv)")
-        print(f"  - Bottleneck Swin Blocks: {use_bottleneck_swin}")
-        print(f"\n Optional Features:")
-        print(f"  - Deep Supervision: {use_deep_supervision}")
-        print(f"  - CBAM Attention: {use_cbam}")
-        print(f"  - Smart Skip Connections: {use_smart_skip}")
-        print(f"  - Cross-Attention: {use_cross_attn}")
-        print(f"  - Multi-Scale Aggregation: {use_multiscale_agg}")
-        print(f"  - GroupNorm: {use_groupnorm} (else BatchNorm)")
-        print(f"  - Positional Embeddings: {use_pos_embed}")
-        print("=" * 80)
-        
-        # Feature projections
-        self.encoder_projections = nn.ModuleList([
-            nn.Sequential(
-                nn.Conv2d(enc_ch, dec_ch, 1, bias=False),
-                self._get_norm_layer(dec_ch),
-                nn.ReLU(inplace=True)
-            )
-            for enc_ch, dec_ch in zip(encoder_channels, decoder_channels)
-        ])
-        
-        # Multi-scale aggregation (optional)
-        if use_multiscale_agg:
-            self.multiscale_agg = MultiScaleAggregation(
-                encoder_channels_list=encoder_channels,
-                out_channels=decoder_channels[3],
-                target_size=None
-            )
-        else:
-            self.multiscale_agg = None
-        
-        # Bottleneck: 2 Swin blocks (same as SimpleDecoder)
+        self.fusion_method = resolve_fusion_method(fusion_method, use_smart_skip)
+        self.use_smart_skip = self.fusion_method == 'smart'
+
+        c1, c2, c3, c4 = self.decoder_channels
+        head = self.head_channels
+        encoder_dim = encoder_channels[3]
+        bottleneck_size = img_size // 32
+
+        # ---- Bottleneck -----------------------------------------------------
+        self.multiscale_agg = MultiScaleAggregation(
+            encoder_channels, use_groupnorm=use_groupnorm) if use_multiscale_agg else None
+
         if use_bottleneck_swin:
-            bottleneck_resolution = (img_size // 32, img_size // 32)
-            encoder_dim = encoder_channels[3]  # 768
-            bottleneck_dim = encoder_dim  # 768
-            
-            if bottleneck_dim == 768:
-                bottleneck_num_heads = 24
-            elif bottleneck_dim % 24 == 0:
-                bottleneck_num_heads = 24
-            elif bottleneck_dim % 16 == 0:
-                bottleneck_num_heads = 16
-            elif bottleneck_dim % 8 == 0:
-                bottleneck_num_heads = 8
-            else:
-                bottleneck_num_heads = 8
-            
-            self.token_projection = None
-            
-            decoder_dim = decoder_channels[3]  # 32
-            self.feature_projection = nn.Sequential(
-                nn.Conv2d(encoder_dim, decoder_dim, 1, bias=False),
-                self._get_norm_layer(decoder_dim),
-                nn.ReLU(inplace=True)
-            )
-            
-            # Projection layers for MSA/p4 to encoder dimension (for token processing)
-            # Used when MSA is enabled or when encoder_tokens not available
-            self.msa_to_encoder_proj = nn.Sequential(
-                nn.Conv2d(decoder_dim, encoder_dim, 1, bias=False),
-                self._get_norm_layer(encoder_dim),
-                nn.ReLU(inplace=True)
-            )
-            self.p4_to_encoder_proj = self.msa_to_encoder_proj  # Same projection for p4
-            
+            # Same width, and by default the same 32 channels per head, as Swin stage 4.
             self.bottleneck_layer = BasicLayer(
-                dim=bottleneck_dim,
-                input_resolution=bottleneck_resolution,
+                dim=encoder_dim,
+                input_resolution=(bottleneck_size, bottleneck_size),
                 depth=2,
-                num_heads=bottleneck_num_heads,
-                window_size=7,
-                mlp_ratio=4.0,
-                qkv_bias=True,
-                drop_path=0.1,
-                norm_layer=nn.LayerNorm,
-                downsample=None,
-                use_checkpoint=False
-            )
+                num_heads=bottleneck_num_heads or encoder_dim // 32,
+                window_size=bottleneck_window_size,
+                drop_path=bottleneck_drop_path)
+            self.bottleneck_norm = nn.LayerNorm(encoder_dim)
+            self.bottleneck_layer.apply(init_transformer_weights)
         else:
             self.bottleneck_layer = None
-            self.token_projection = None
-            self.feature_projection = None
-        
-        # Optional: Cross-Attention Bottleneck
-        if use_cross_attn:
-            self.cross_attn = CrossAttentionBottleneck(
-                decoder_dim=decoder_channels[3],
-                encoder_dim=encoder_channels[3],
-                num_heads=8
-            )
-        else:
-            self.cross_attn = None
-        
-        # Optional: CBAM for bottleneck
-        if use_cbam:
-            self.bottleneck_cbam = ImprovedCBAM(decoder_channels[3])
-        else:
-            self.bottleneck_cbam = None
-        
-        # Optional: Positional Embeddings
-        if use_pos_embed:
-            self.pos_embed = PositionalEmbedding2D(
-                decoder_channels[3], img_size // 32, img_size // 32
-            )
-        else:
-            self.pos_embed = None
-        
-        # Decoder stages with MBConv blocks
-        # Stage 1: 32 -> 256 (with upsampling)
-        self.decoder1 = nn.Sequential(
-            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False),
-            MBConvBlock(32, 256, expansion_ratio=6, kernel_size=3, stride=1, use_groupnorm=use_groupnorm),
-            MBConvBlock(256, 256, expansion_ratio=6, kernel_size=3, stride=1, use_groupnorm=use_groupnorm)
+
+        self.feature_projection = nn.Sequential(
+            nn.Conv2d(encoder_dim, c4, 1, bias=False),
+            self._norm(c4),
+            nn.ReLU(inplace=True)
         )
-        
-        if use_smart_skip:
-            self.skip1 = ImprovedSmartSkipConnection(
-                encoder_channels=decoder_channels[3],  # p4 (e4) → decoder1
-                decoder_channels=decoder_channels[0],  # decoder1 outputs 256 channels
-                fusion_type='concat'
-            )
-        else:
-            self.skip1 = SimpleSkipConnection(
-                encoder_channels=decoder_channels[3],  # p4 (e4) → decoder1
-                decoder_channels=decoder_channels[0],  # decoder1 outputs 256 channels
-                use_groupnorm=use_groupnorm
-            )
-        
-        # Stage 2: 256 -> 128 (with upsampling)
-        self.decoder2 = nn.Sequential(
-            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False),
-            MBConvBlock(256, 128, expansion_ratio=6, kernel_size=3, stride=1, use_groupnorm=use_groupnorm),
-            MBConvBlock(128, 128, expansion_ratio=6, kernel_size=3, stride=1, use_groupnorm=use_groupnorm)
-        )
-        
-        if use_smart_skip:
-            self.skip2 = ImprovedSmartSkipConnection(
-                encoder_channels=decoder_channels[2],  # p3 (e3) → decoder2
-                decoder_channels=decoder_channels[1],  # decoder2 outputs 128 channels
-                fusion_type='concat'
-            )
-        else:
-            self.skip2 = SimpleSkipConnection(
-                encoder_channels=decoder_channels[2],  # p3 (e3) → decoder2
-                decoder_channels=decoder_channels[1],  # decoder2 outputs 128 channels
-                use_groupnorm=use_groupnorm
-            )
-        
-        # Stage 3: 128 -> 64 (with upsampling)
-        self.decoder3 = nn.Sequential(
-            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False),
-            MBConvBlock(128, 64, expansion_ratio=6, kernel_size=3, stride=1, use_groupnorm=use_groupnorm),
-            MBConvBlock(64, 64, expansion_ratio=6, kernel_size=3, stride=1, use_groupnorm=use_groupnorm)
-        )
-        
-        if use_smart_skip:
-            self.skip3 = ImprovedSmartSkipConnection(
-                encoder_channels=decoder_channels[1],  # p2 (e2) → decoder3
-                decoder_channels=decoder_channels[2],  # decoder3 outputs 64 channels
-                fusion_type='concat'
-            )
-        else:
-            self.skip3 = SimpleSkipConnection(
-                encoder_channels=decoder_channels[1],  # p2 (e2) → decoder3
-                decoder_channels=decoder_channels[2],  # decoder3 outputs 64 channels
-                use_groupnorm=use_groupnorm
-            )
-        
-        # Skip connection for decoder4: e1 (p1) → decoder4
-        if use_smart_skip:
-            self.skip4 = ImprovedSmartSkipConnection(
-                encoder_channels=decoder_channels[0],  # p1 (e1) → decoder4
-                decoder_channels=64,  # decoder4 output is 64 channels
-                fusion_type='concat'
-            )
-        else:
-            self.skip4 = SimpleSkipConnection(
-                encoder_channels=decoder_channels[0],  # p1 (e1) → decoder4
-                decoder_channels=64,  # decoder4 output is 64 channels
-                use_groupnorm=use_groupnorm
-            )
-        
-        # Stage 4: 64 -> 64 (with progressive upsampling: 2x → MBConv → 2x)
-        # This matches U-Net design principles: progressive 2x upsampling is better than single 4x
-        # Consistent with other decoder stages which all use 2x upsampling
-        self.decoder4 = nn.Sequential(
-            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False),  # First 2x upsampling
-            MBConvBlock(64, 64, expansion_ratio=6, kernel_size=3, stride=1, use_groupnorm=use_groupnorm),
-            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)   # Second 2x upsampling
-        )
-        
-        # Segmentation head
+        self.bottleneck_cbam = ImprovedCBAM(c4) if use_cbam else None
+        self.pos_embed = PositionalEmbedding2D(
+            c4, bottleneck_size, bottleneck_size) if use_pos_embed else None
+        self.cross_attn = CrossAttentionBottleneck(
+            decoder_dim=c4, encoder_dim=encoder_dim, num_heads=8) if use_cross_attn else None
+
+        # ---- Decoder stages: each doubles the resolution, then fuses a skip ---
+        self.decoder1 = self._stage(c4, c3)
+        self.skip1 = create_skip_connection(self.fusion_method, encoder_channels[2], c3, use_groupnorm)
+        self.decoder2 = self._stage(c3, c2)
+        self.skip2 = create_skip_connection(self.fusion_method, encoder_channels[1], c2, use_groupnorm)
+        self.decoder3 = self._stage(c2, c1)
+        self.skip3 = create_skip_connection(self.fusion_method, encoder_channels[0], c1, use_groupnorm)
+
+        # Strides 4 -> 2 -> 1. The encoder has no features here; the optional
+        # detail branch supplies stride-2 features taken from the image.
+        self.decoder4 = nn.Sequential(self._upsample(), self._make_final_block(c1, head))
+        self.detail_branch = DetailBranch(
+            head, use_groupnorm=use_groupnorm) if use_detail_branch else None
+        self.final_upsample = self._upsample()
+
         self.seg_head = nn.Sequential(
-            nn.Conv2d(64, 64, 3, padding=1, bias=False),
-            self._get_norm_layer(64),
+            nn.Conv2d(head, head, 3, padding=1, bias=False),
+            self._norm(head),
             nn.ReLU(inplace=True),
             nn.Dropout2d(0.1),
-            nn.Conv2d(64, num_classes, 1)
+            nn.Conv2d(head, num_classes, 1)
         )
-        
-        # Auxiliary heads for deep supervision (MSAGHNet-style: simple OutConv, 3x3 conv)
-        # Outputs at native resolutions (NO upsampling) - matching Network model multi-resolution approach
-        if use_deep_supervision:
-            self.aux_heads = nn.ModuleList([
-                nn.Conv2d(decoder_channels[0], num_classes, 3, padding=1),  # Stage 1: H/16, 256 channels
-                nn.Conv2d(decoder_channels[1], num_classes, 3, padding=1),  # Stage 2: H/8, 128 channels
-                nn.Conv2d(decoder_channels[2], num_classes, 3, padding=1),  # Stage 3: H/4, 64 channels
-            ])
-        else:
-            self.aux_heads = None
-    
-    def _get_norm_layer(self, channels):
-        """Get normalization layer based on flag."""
-        if self.use_groupnorm:
-            return get_norm_layer(channels, 'group')
-        else:
-            return nn.BatchNorm2d(channels)
-    
-    def forward(self, encoder_features, encoder_tokens=None):
+
+        # Deep supervision heads for strides 16, 8 and 4
+        self.aux_heads = nn.ModuleList([
+            nn.Conv2d(channels, num_classes, 3, padding=1) for channels in (c3, c2, c1)
+        ]) if use_deep_supervision else None
+
+        self._print_summary()
+
+    # ---- Overridden by subclasses -------------------------------------------
+    def _make_block(self, in_channels, out_channels):
+        """Convolution block(s) of one decoder stage."""
+        raise NotImplementedError
+
+    def _make_final_block(self, in_channels, out_channels):
+        """Convolution block at stride 2."""
+        return nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, 3, padding=1, bias=False),
+            self._norm(out_channels),
+            nn.ReLU(inplace=True)
+        )
+
+    # ---- Helpers --------------------------------------------------------------
+    def _norm(self, channels):
+        return get_norm_layer(channels, 'group' if self.use_groupnorm else 'batch')
+
+    @staticmethod
+    def _upsample():
+        return nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
+
+    def _stage(self, in_channels, out_channels):
+        layers = [self._upsample(), self._make_block(in_channels, out_channels)]
+        if self.use_cbam:
+            layers.append(ImprovedCBAM(out_channels))
+        return nn.Sequential(*layers)
+
+    def _print_summary(self):
+        print("=" * 80)
+        print(f" {self.name.upper()} DECODER")
+        print("=" * 80)
+        print(f"  - Decoder Channels: {list(self.decoder_channels)}")
+        print(f"  - Bottleneck Swin Blocks: {self.use_bottleneck_swin}")
+        print(f"  - Skip Fusion: {self.fusion_method} ({type(self.skip1).__name__})")
+        print(f"  - Deep Supervision: {self.use_deep_supervision}")
+        print(f"  - CBAM Attention: {self.use_cbam}")
+        print(f"  - Cross-Attention: {self.use_cross_attn}")
+        print(f"  - Multi-Scale Aggregation: {self.use_multiscale_agg}")
+        print(f"  - Detail Branch (stride 2): {self.use_detail_branch}")
+        print(f"  - Normalization: {'GroupNorm' if self.use_groupnorm else 'BatchNorm'}")
+        print(f"  - Positional Embeddings: {self.use_pos_embed}")
+        print("=" * 80)
+
+    # ---- Forward ----------------------------------------------------------------
+    def forward(self, encoder_features, image=None):
         f1, f2, f3, f4 = encoder_features
-        
-        p1 = self.encoder_projections[0](f1)
-        p2 = self.encoder_projections[1](f2)
-        p3 = self.encoder_projections[2](f3)
-        p4 = self.encoder_projections[3](f4)
-        
-        if self.use_multiscale_agg:
-            # If MSA enabled: bottleneck receives input ONLY from MSA output (not MSA + p4)
-            bottleneck_feat = self.multiscale_agg([f1, f2, f3, f4])
-            if bottleneck_feat.shape[2:] != p4.shape[2:]:
-                bottleneck_feat = F.interpolate(bottleneck_feat, size=p4.shape[2:], 
-                                              mode='bilinear', align_corners=False)
-            x = bottleneck_feat  # MSA output ONLY (no addition with p4)
-        else:
-            # If MSA disabled: bottleneck receives input ONLY from e4 (p4)
-            x = p4
-        
-        # Bottleneck: 2 Swin blocks
-        if self.use_bottleneck_swin:
-            if encoder_tokens is not None:
-                stage4_tokens = encoder_tokens
-                x_tokens = self.bottleneck_layer(stage4_tokens)
-                B, L, C = x_tokens.shape
-                H = W = int(L ** 0.5)
-                x = x_tokens.transpose(1, 2).view(B, C, H, W)
-                x = self.feature_projection(x)
-            else:
-                B, C, H, W = x.shape
-                x_tokens = x.flatten(2).permute(0, 2, 1)
-                x_tokens = self.bottleneck_layer(x_tokens)
-                x = x_tokens.permute(0, 2, 1).reshape(B, C, H, W)
-                if self.feature_projection is not None and C != self.decoder_channels[3]:
-                    x = self.feature_projection(x)
-        
+
+        x = self.multiscale_agg(encoder_features) if self.multiscale_agg is not None else f4
+
+        if self.bottleneck_layer is not None:
+            B, C, H, W = x.shape
+            tokens = self.bottleneck_norm(self.bottleneck_layer(x.flatten(2).transpose(1, 2)))
+            x = tokens.transpose(1, 2).reshape(B, C, H, W)
+
+        x = self.feature_projection(x)
         if self.bottleneck_cbam is not None:
             x = self.bottleneck_cbam(x)
-        
         if self.pos_embed is not None:
             x = self.pos_embed(x)
-        
-        if self.use_cross_attn and encoder_tokens is not None:
-            x = self.cross_attn(x, encoder_tokens)
-        
-        aux_outputs = [] if self.use_deep_supervision else None
-        
-        # Stage 1: H/32 -> H/16 (Upsample then MBConv)
-        x = self.decoder1(x)
-        x = self.skip1(p4, x)  # e4 (p4) → decoder1
-        if self.use_deep_supervision:
-            # Output at native resolution (H/16) - NO upsampling (multi-resolution deep supervision)
-            aux_out1 = self.aux_heads[0](x)  # [B, num_classes, H/16, W/16]
-            aux_outputs.append(aux_out1)
-        
-        # Stage 2: H/16 -> H/8 (Upsample then MBConv)
-        x = self.decoder2(x)
-        x = self.skip2(p3, x)  # e3 (p3) → decoder2
-        if self.use_deep_supervision:
-            # Output at native resolution (H/8) - NO upsampling (multi-resolution deep supervision)
-            aux_out2 = self.aux_heads[1](x)  # [B, num_classes, H/8, W/8]
-            aux_outputs.append(aux_out2)
-        
-        # Stage 3: H/8 -> H/4 (Upsample then MBConv)
-        x = self.decoder3(x)
-        x = self.skip3(p2, x)  # e2 (p2) → decoder3
-        if self.use_deep_supervision:
-            # Output at native resolution (H/4) - NO upsampling (multi-resolution deep supervision)
-            aux_out3 = self.aux_heads[2](x)  # [B, num_classes, H/4, W/4]
-            aux_outputs.append(aux_out3)
-        
-        # Stage 4: H/4 -> H (Upsample then MBConv)
-        x = self.decoder4(x)
-        x = self.skip4(p1, x)  # e1 (p1) → decoder4
-        main_output = self.seg_head(x)
-        
-        if self.use_deep_supervision:
-            return main_output, aux_outputs
-        else:
-            return main_output
-    
+        if self.cross_attn is not None:
+            x = self.cross_attn(x, f4.flatten(2).transpose(1, 2))
+
+        d1 = self.skip1(f3, self.decoder1(x))   # stride 16
+        d2 = self.skip2(f2, self.decoder2(d1))  # stride 8
+        d3 = self.skip3(f1, self.decoder3(d2))  # stride 4
+
+        x = self.decoder4(d3)                   # stride 2
+        if self.detail_branch is not None:
+            if image is None:
+                raise ValueError("use_detail_branch=True needs the input image")
+            x = self.detail_branch(image, x)
+        main_output = self.seg_head(self.final_upsample(x))
+
+        if self.aux_heads is not None:
+            return main_output, [head(d) for head, d in zip(self.aux_heads, (d1, d2, d3))]
+        return main_output
+
     def get_model_info(self):
         """Get model information."""
         return {
-            'decoder_type': 'EfficientNetB4Decoder',
+            'decoder_type': type(self).__name__,
             'encoder_channels': self.encoder_channels,
-            'decoder_channels': self.decoder_channels,
+            'decoder_channels': list(self.decoder_channels),
             'num_classes': self.num_classes,
+            'fusion_method': self.fusion_method,
             'use_deep_supervision': self.use_deep_supervision,
             'use_cbam': self.use_cbam,
             'use_smart_skip': self.use_smart_skip,
@@ -2446,128 +722,55 @@ class EfficientNetB4Decoder(nn.Module):
             'use_groupnorm': self.use_groupnorm,
             'use_pos_embed': self.use_pos_embed,
             'use_bottleneck_swin': self.use_bottleneck_swin,
+            'use_detail_branch': self.use_detail_branch,
             'total_params': sum(p.numel() for p in self.parameters()),
             'trainable_params': sum(p.numel() for p in self.parameters() if p.requires_grad)
         }
 
 
-# ============================================================================
-# HYBRID2 BASELINE MODEL (Swin Encoder + Swin Bottleneck + Simple Decoder)
-# ============================================================================
+class SimpleDecoder(Hybrid2Decoder):
+    """Plain CNN decoder: two 3x3 convolutions per stage."""
 
-class Hybrid2Baseline(nn.Module):
-    """Hybrid2 model with configurable enhancements via flags."""
-    
-    def __init__(self, encoder, decoder):
-        super().__init__()
-        self.encoder = encoder
-        self.decoder = decoder
-        self.num_classes = decoder.num_classes
-        self.img_size = getattr(decoder, 'img_size', 224)
-    
-    def forward(self, x):
-        encoder_features = self.encoder(x)
-        encoder_tokens = None
-        
-        # Extract Stage 4 tokens for bottleneck processing
-        if self.decoder.use_bottleneck_swin or self.decoder.use_cross_attn:
-            f4 = encoder_features[3]  # (B, 768, 7, 7)
-            B, C, H, W = f4.shape
-            encoder_tokens = f4.flatten(2).permute(0, 2, 1)  # (B, 49, 768)
-        
-        return self.decoder(encoder_features, encoder_tokens)
-    
-    def get_model_info(self):
-        """Get comprehensive model information."""
-        return {
-            'model_type': 'Hybrid2Baseline',
-            'num_classes': self.num_classes,
-            'img_size': self.img_size,
-            'decoder': self.decoder.get_model_info(),
-            'total_params': sum(p.numel() for p in self.parameters()),
-            'trainable_params': sum(p.numel() for p in self.parameters() if p.requires_grad)
-        }
+    name = 'Simple'
+
+    def __init__(self, encoder_channels, num_classes=6, efficientnet_variant='b4', **kwargs):
+        # The variant only selects the channel widths.
+        widths = {'b0': (16, 32, 64, 128), 'b4': (32, 64, 128, 256)}
+        if efficientnet_variant not in widths:
+            raise ValueError(f"Unsupported EfficientNet variant: {efficientnet_variant}")
+        self.decoder_channels = widths[efficientnet_variant]
+        self.head_channels = self.decoder_channels[0]
+        super().__init__(encoder_channels, num_classes, **kwargs)
+
+    def _make_block(self, in_channels, out_channels):
+        return SimpleDecoderBlock(in_channels, out_channels, use_groupnorm=self.use_groupnorm)
 
 
-# ============================================================================
-# FACTORY FUNCTION
-# ============================================================================
+class ResNet50Decoder(Hybrid2Decoder):
+    """Decoder built from ResNet50 bottleneck blocks."""
 
-def create_hybrid2_baseline(num_classes=6, img_size=224, decoder='simple',
-                           efficientnet_variant='b4',
-                           use_deep_supervision=False, use_cbam=False, 
-                           use_smart_skip=False, use_cross_attn=False,
-                           use_multiscale_agg=False, use_groupnorm=True,
-                           use_pos_embed=True):
-    """
-    Create Hybrid2 model with configurable decoder and enhancements.
-    
-    Args:
-        decoder: Decoder type - 'simple', 'EfficientNet-B4', or 'ResNet50'
-        All other flags control enhancements (same as before)
-    """
-    encoder = SwinEncoder(
-        img_size=img_size,
-        patch_size=4,
-        in_chans=3,
-        embed_dim=96,
-        depths=[2, 2, 2, 2],
-        num_heads=[3, 6, 12, 24],
-        window_size=7,
-        mlp_ratio=4.0,
-        qkv_bias=True,
-        drop_path_rate=0.1,
-        norm_layer=nn.LayerNorm,
-        ape=False,
-        patch_norm=True
-    )
-    
-    encoder_channels = encoder.get_channels()
-    
-    # Select decoder based on decoder type
-    if decoder.lower() == 'resnet50':
-        decoder_module = ResNet50Decoder(
-            encoder_channels=encoder_channels,
-            num_classes=num_classes,
-            use_deep_supervision=use_deep_supervision,
-            use_cbam=use_cbam,
-            use_smart_skip=use_smart_skip,
-            use_cross_attn=use_cross_attn,
-            use_multiscale_agg=use_multiscale_agg,
-            use_groupnorm=use_groupnorm,
-            use_pos_embed=use_pos_embed,
-            use_bottleneck_swin=True,
-            img_size=img_size
+    name = 'ResNet50'
+    decoder_channels = (64, 128, 256, 512)
+    head_channels = 64
+
+    def _make_block(self, in_channels, out_channels):
+        return ResNet50BottleneckBlock(
+            in_channels, out_channels // ResNet50BottleneckBlock.expansion,
+            use_groupnorm=self.use_groupnorm)
+
+
+class EfficientNetB4Decoder(Hybrid2Decoder):
+    """Decoder built from EfficientNet MBConv blocks, two per stage."""
+
+    name = 'EfficientNet-B4'
+    decoder_channels = (64, 128, 256, 256)
+    head_channels = 64
+
+    def _make_block(self, in_channels, out_channels):
+        return nn.Sequential(
+            MBConvBlock(in_channels, out_channels, use_groupnorm=self.use_groupnorm),
+            MBConvBlock(out_channels, out_channels, use_groupnorm=self.use_groupnorm)
         )
-    elif decoder.lower() == 'efficientnet-b4' or decoder.lower() == 'efficientnet_b4':
-        # Use REAL EfficientNet-B4 decoder with MBConv blocks
-        decoder_module = EfficientNetB4Decoder(
-            encoder_channels=encoder_channels,
-            num_classes=num_classes,
-            use_deep_supervision=use_deep_supervision,
-            use_cbam=use_cbam,
-            use_smart_skip=use_smart_skip,
-            use_cross_attn=use_cross_attn,
-            use_multiscale_agg=use_multiscale_agg,
-            use_groupnorm=use_groupnorm,
-            use_pos_embed=use_pos_embed,
-            use_bottleneck_swin=True,
-            img_size=img_size
-        )
-    else:  # 'simple' or default
-        decoder_module = SimpleDecoder(
-            encoder_channels=encoder_channels,
-            num_classes=num_classes,
-            efficientnet_variant=efficientnet_variant,
-            use_deep_supervision=use_deep_supervision,
-            use_cbam=use_cbam,
-            use_smart_skip=use_smart_skip,
-            use_cross_attn=use_cross_attn,
-            use_multiscale_agg=use_multiscale_agg,
-            use_groupnorm=use_groupnorm,
-            use_pos_embed=use_pos_embed,
-            use_bottleneck_swin=True,
-            img_size=img_size
-        )
-    
-    return Hybrid2Baseline(encoder, decoder_module)
+
+    def _make_final_block(self, in_channels, out_channels):
+        return MBConvBlock(in_channels, out_channels, use_groupnorm=self.use_groupnorm)

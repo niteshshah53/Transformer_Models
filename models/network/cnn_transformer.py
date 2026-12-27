@@ -1,11 +1,31 @@
+"""Hybrid-1: CNN encoder (EfficientNet-B4 or ResNet-50) with a Swin Transformer decoder.
+
+Data flow for a 224x224 input and ``embed_dim`` = C::
+
+    image -> CNN encoder -> 4 feature maps (H/4, H/8, H/16, H/32)
+          -> adapters    -> tokens with C, 2C, 4C, 8C channels
+          -> bottleneck  -> 2 Swin blocks (or MSFA+MCT) at H/32
+          -> decoder     -> skip fusion + Swin blocks at H/16, H/8, H/4
+          -> 4x expand   -> segmentation head at full resolution
+"""
+
+import timm
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint as checkpoint
-from einops import rearrange
-from timm.models.layers import DropPath, to_2tuple, trunc_normal_
-import timm
-import copy
+from einops import rearrange, repeat
+from einops.layers.torch import Rearrange
+
+try:
+    from timm.layers import DropPath, to_2tuple, trunc_normal_
+except ImportError:  # timm < 0.9
+    from timm.models.layers import DropPath, to_2tuple, trunc_normal_
+
+
+FUSION_METHODS = ('simple', 'smart', 'fourier', 'gcff')
+ADAPTER_MODES = ('external', 'streaming')
+ENCODER_TYPES = ('efficientnet', 'resnet50')
 
 
 def get_norm_layer(channels, norm_type='group', num_groups=32):
@@ -17,6 +37,19 @@ def get_norm_layer(channels, norm_type='group', num_groups=32):
         return nn.GroupNorm(num_groups=num_groups, num_channels=channels)
     else:
         return nn.BatchNorm2d(channels)
+
+
+def tokens_to_map(tokens):
+    """(B, H*W, C) -> (B, C, H, W) for square feature maps."""
+    batch, length, channels = tokens.shape
+    size = int(round(length ** 0.5))
+    assert size * size == length, f"expected a square feature map, got {length} tokens"
+    return tokens.transpose(1, 2).reshape(batch, channels, size, size)
+
+
+def map_to_tokens(feature):
+    """(B, C, H, W) -> (B, H*W, C)."""
+    return feature.flatten(2).transpose(1, 2)
 
 
 class Mlp(nn.Module):
@@ -245,13 +278,11 @@ class FinalPatchExpand_X4(nn.Module):
 
 
 class BasicLayer(nn.Module):
-    """A basic Swin Transformer layer for one stage (encoder-style, no upsample).
-    
-    This matches SwinUnet's BasicLayer implementation.
-    """
+    """A stage of Swin blocks at one resolution (used by bottleneck and decoder)."""
+
     def __init__(self, dim, input_resolution, depth, num_heads, window_size,
                  mlp_ratio=4., qkv_bias=True, qk_scale=None, drop=0., attn_drop=0.,
-                 drop_path=0., norm_layer=nn.LayerNorm, downsample=None, use_checkpoint=False):
+                 drop_path=0., norm_layer=nn.LayerNorm, use_checkpoint=False):
         super().__init__()
         self.dim = dim
         self.input_resolution = input_resolution
@@ -269,57 +300,32 @@ class BasicLayer(nn.Module):
                                  norm_layer=norm_layer)
             for i in range(depth)])
 
-        if downsample is not None:
-            self.downsample = downsample(input_resolution, dim=dim, norm_layer=norm_layer)
-        else:
-            self.downsample = None
-
-    def forward(self, x):
+    def forward_blocks(self, x):
         for blk in self.blocks:
-            if self.use_checkpoint:
-                x = checkpoint.checkpoint(blk, x)
+            if self.use_checkpoint and self.training:
+                x = checkpoint.checkpoint(blk, x, use_reentrant=False)
             else:
                 x = blk(x)
-        if self.downsample is not None:
-            x = self.downsample(x)
         return x
 
+    def forward(self, x):
+        return self.forward_blocks(x)
 
-class BasicLayer_up(nn.Module):
+
+class BasicLayer_up(BasicLayer):
+    """Decoder stage: Swin blocks, then an optional 2x patch expanding layer."""
+
     def __init__(self, dim, input_resolution, depth, num_heads, window_size,
-                 mlp_ratio=4., qkv_bias=True, qk_scale=None, drop=0., attn_drop=0.,
-                 drop_path=0., norm_layer=nn.LayerNorm, upsample=None, use_checkpoint=False):
-        super().__init__()
-        self.dim = dim
-        self.input_resolution = input_resolution
-        self.depth = depth
-        self.use_checkpoint = use_checkpoint
-
-        self.blocks = nn.ModuleList([
-            SwinTransformerBlock(dim=dim, input_resolution=input_resolution,
-                                 num_heads=num_heads, window_size=window_size,
-                                 shift_size=0 if (i % 2 == 0) else window_size // 2,
-                                 mlp_ratio=mlp_ratio,
-                                 qkv_bias=qkv_bias, qk_scale=qk_scale,
-                                 drop=drop, attn_drop=attn_drop,
-                                 drop_path=drop_path[i] if isinstance(drop_path, list) else drop_path,
-                                 norm_layer=norm_layer)
-            for i in range(depth)])
-
+                 norm_layer=nn.LayerNorm, upsample=None, **kwargs):
+        super().__init__(dim, input_resolution, depth, num_heads, window_size,
+                         norm_layer=norm_layer, **kwargs)
+        self.upsample = None
         if upsample is not None:
-            self.upsample = PatchExpand(input_resolution, dim=dim, dim_scale=2, norm_layer=norm_layer)
-        else:
-            self.upsample = None
+            self.upsample = upsample(input_resolution, dim=dim, dim_scale=2, norm_layer=norm_layer)
 
     def forward(self, x):
-        for blk in self.blocks:
-            if self.use_checkpoint:
-                x = checkpoint.checkpoint(blk, x)
-            else:
-                x = blk(x)
-        if self.upsample is not None:
-            x = self.upsample(x)
-        return x
+        x = self.forward_blocks(x)
+        return x if self.upsample is None else self.upsample(x)
 
 
 class CNNFeatureAdapter(nn.Module):
@@ -380,116 +386,48 @@ class CNNFeatureAdapter(nn.Module):
 
 
 class FourierFeatureFusion(nn.Module):
+    """Fuse decoder and encoder tokens in the frequency domain.
+
+    Magnitudes are blended with a learned weight per channel. The phase is that
+    of the blended complex spectrum. Phase *angles* must not be averaged: they
+    wrap around at +-pi, so the mean of +179 and -179 degrees would come out as
+    0 instead of 180.
     """
-    Fourier-based feature fusion for CNN-Transformer hybrid models.
-    Combines features using FFT in frequency domain with proper dimension handling.
-    """
-    def __init__(self, in_dim1, in_dim2, out_dim):
+
+    def __init__(self, in_dim1, in_dim2, out_dim, eps=1e-3):
         super().__init__()
-        self.in_dim1 = in_dim1
-        self.in_dim2 = in_dim2
-        self.out_dim = out_dim
-        
-        # Project to common dimension first
+        self.eps = eps
         self.proj1 = nn.Linear(in_dim1, out_dim)
         self.proj2 = nn.Linear(in_dim2, out_dim)
-        
-        # Final projection after fusion
+        self.mix_logit = nn.Parameter(torch.zeros(1, out_dim, 1, 1))  # sigmoid(0) = 0.5
         self.fusion_proj = nn.Linear(out_dim, out_dim)
         self.norm = nn.LayerNorm(out_dim)
-        
-    def forward(self, feat1, feat2):
-        """
-        Args:
-            feat1: (B, L1, dim1) - First feature map (decoder)
-            feat2: (B, L2, dim2) - Second feature map (encoder skip)
-            
-        Returns:
-            fused: (B, L1, out_dim) - Fused features matching feat1 spatial size
-        """
-        B, L1, dim1 = feat1.shape
-        _, L2, dim2 = feat2.shape
-        
-        # Project both features to output dimension
-        feat1_proj = self.proj1(feat1)  # (B, L1, out_dim)
-        feat2_proj = self.proj2(feat2)  # (B, L2, out_dim)
-        
-        # Get spatial dimensions
-        H1 = W1 = int(L1 ** 0.5)
-        H2 = W2 = int(L2 ** 0.5)
-        
-        # Reshape to 2D spatial format
-        feat1_2d = feat1_proj.view(B, H1, W1, self.out_dim)  # (B, H1, W1, C)
-        feat2_2d = feat2_proj.view(B, H2, W2, self.out_dim)  # (B, H2, W2, C)
-        
-        # If spatial sizes differ, interpolate feat2 to match feat1
-        if H1 != H2 or W1 != W2:
-            feat2_2d = feat2_2d.permute(0, 3, 1, 2)  # (B, C, H2, W2)
-            feat2_2d = torch.nn.functional.interpolate(
-                feat2_2d, size=(H1, W1), mode='bilinear', align_corners=False
-            )
-            feat2_2d = feat2_2d.permute(0, 2, 3, 1)  # (B, H1, W1, C)
-        
-        # Permute for FFT: (B, H, W, C) -> (B, C, H, W)
-        feat1_2d = feat1_2d.permute(0, 3, 1, 2)  # (B, C, H1, W1)
-        feat2_2d = feat2_2d.permute(0, 3, 1, 2)  # (B, C, H1, W1)
-        
-        # Store original dtype for conversion back
-        original_dtype = feat1_2d.dtype
-        
-        # Convert to float32 for FFT (cuFFT requires float32 for non-power-of-2 dimensions)
-        # This is especially important when using mixed precision training
-        feat1_2d_fp32 = feat1_2d.float()
-        feat2_2d_fp32 = feat2_2d.float()
-        
-        # Transform to frequency domain (apply FFT across spatial dimensions)
-        # rfft2 always operates on the last two dimensions (H, W) - no dim parameter needed
-        feat1_fft = torch.fft.rfft2(feat1_2d_fp32, norm='ortho')  # (B, C, H1, W1//2+1)
-        feat2_fft = torch.fft.rfft2(feat2_2d_fp32, norm='ortho')  # (B, C, H1, W1//2+1)
-        
-        # Extract magnitude and phase
-        feat1_mag = torch.abs(feat1_fft)
-        feat1_phase = torch.angle(feat1_fft)
-        feat2_mag = torch.abs(feat2_fft)
-        feat2_phase = torch.angle(feat2_fft)
-        
-        # Fuse in frequency domain (weighted average)
-        # You can adjust the weights (0.5, 0.5) for different fusion strategies
-        fused_mag = 0.5 * feat1_mag + 0.5 * feat2_mag
-        fused_phase = 0.5 * feat1_phase + 0.5 * feat2_phase
-        
-        # Reconstruct complex representation
-        fused_complex = fused_mag * torch.exp(1j * fused_phase)
-        
-        # Transform back to spatial domain
-        # CRITICAL: Specify the output size (s parameter) to ensure correct dimensions
-        # irfft2 always operates on the last two dimensions - no dim parameter needed
-        fused_spatial = torch.fft.irfft2(fused_complex, s=(H1, W1), norm='ortho')
-        
-        # Convert back to original dtype (float16 if using mixed precision)
-        fused_spatial = fused_spatial.to(original_dtype)
-        
-        # Permute back: (B, C, H1, W1) -> (B, H1, W1, C)
-        fused_spatial = fused_spatial.permute(0, 2, 3, 1)
-        
-        # Reshape to tokens: (B, H1, W1, C) -> (B, L1, C)
-        fused_tokens = fused_spatial.reshape(B, H1 * W1, self.out_dim)
-        
-        # Verify the shape is correct
-        assert fused_tokens.shape == (B, L1, self.out_dim), \
-            f"Shape mismatch: expected ({B}, {L1}, {self.out_dim}), got {fused_tokens.shape}"
-        
-        # Final projection and normalization
-        output = self.fusion_proj(fused_tokens)
-        output = self.norm(output)
-        
-        return output
+
+    def _abs(self, spectrum):
+        return (spectrum.pow(2).sum(dim=-1, keepdim=True) + self.eps ** 2).sqrt()
+
+    def fuse_spectra(self, decoder_feat, encoder_feat):
+        size = decoder_feat.shape[2:]
+        # FFTs are not supported (or not accurate) in half precision.
+        with torch.autocast(device_type=decoder_feat.device.type, enabled=False):
+            weight = torch.sigmoid(self.mix_logit.float()).unsqueeze(-1)
+            decoder_fft = torch.view_as_real(torch.fft.rfft2(decoder_feat.float(), norm='ortho'))
+            encoder_fft = torch.view_as_real(torch.fft.rfft2(encoder_feat.float(), norm='ortho'))
+            blended = weight * decoder_fft + (1 - weight) * encoder_fft
+            magnitude = weight * self._abs(decoder_fft) + (1 - weight) * self._abs(encoder_fft)
+            fused_fft = blended * (magnitude / self._abs(blended))
+            return torch.fft.irfft2(torch.view_as_complex(fused_fft.contiguous()), s=size, norm='ortho')
+
+    def forward(self, encoder_tokens, decoder_tokens):
+        decoder_map = tokens_to_map(self.proj1(decoder_tokens))
+        encoder_map = tokens_to_map(self.proj2(encoder_tokens))
+        fused = map_to_tokens(self.fuse_spectra(decoder_map, encoder_map))
+        return self.norm(self.fusion_proj(fused.to(decoder_map.dtype)))
 
 
 # ============================================================================
 # MSFA + MCT Hybrid Bottleneck Components
 # ============================================================================
-# Adapted from components.py to work with token-based bottleneck
 
 def pair(t):
     """Helper function to ensure tuple format"""
@@ -542,7 +480,6 @@ class Attention(nn.Module):
         ) if project_out else nn.Identity()
 
     def forward(self, x):
-        from einops import rearrange
         qkv = self.to_qkv(x).chunk(3, dim=-1)
         q, k, v = map(lambda t: rearrange(t, 'b n (h d) -> b h n d', h=self.heads), qkv)
 
@@ -576,200 +513,102 @@ class Transformer(nn.Module):
 
 
 class MSFA(nn.Module):
-    """
-    Multi-Scale Feature Aggregation (MSFA) module.
-    Adapted from MSAGHNet (components.py) for bottleneck processing.
-    
-    Architecture:
-    - 5 branches: 4 atrous convolutions (dilations 1, 2, 4, 8) + 1 avg pool branch
-    - Attention mechanism for atrous branches
-    - Concat all branches + 1x1 conv fusion
-    """
-    def __init__(self, ch_in=768, out_channel=768):
-        super(MSFA, self).__init__()
+    """Multi-Scale Feature Aggregation, adapted from MSAGHNet.
 
+    A 1x1 convolution, four atrous 3x3 convolutions (dilation 1, 2, 4, 8) that
+    are re-weighted by a sigmoid attention map, and an average-pooling branch
+    are concatenated and fused by a 1x1 convolution.
+    """
+
+    def __init__(self, ch_in=768, out_channel=768):
+        super().__init__()
         depth = out_channel // 4
         self.pool = nn.AvgPool2d(3, stride=1, padding=1)
-        self.conv = nn.Conv2d(ch_in, depth, 1, 1)
-
-        self.atrous_block1 = nn.Conv2d(ch_in, depth, 1, 1)
-        self.atrous_block6 = nn.Conv2d(ch_in, depth, 3, 1, padding=1, dilation=1)
-        self.atrous_block12 = nn.Conv2d(ch_in, depth, 3, 1, padding=2, dilation=2)
-        self.atrous_block18 = nn.Conv2d(ch_in, depth, 3, 1, padding=4, dilation=4)
-        self.atrous_block21 = nn.Conv2d(ch_in, depth, 3, 1, padding=8, dilation=8)
-        self.attention = nn.Conv2d(depth * 4, 4, 1, padding=0, groups=4, bias=False)
-        self.conv_1x1_output = nn.Conv2d(depth * 6, out_channel, 1, 1)
+        self.conv = nn.Conv2d(ch_in, depth, 1)
+        self.point_conv = nn.Conv2d(ch_in, depth, 1)
+        self.atrous_convs = nn.ModuleList([
+            nn.Conv2d(ch_in, depth, 3, padding=dilation, dilation=dilation)
+            for dilation in (1, 2, 4, 8)
+        ])
+        self.attention = nn.Conv2d(depth * 4, 4, 1, groups=4, bias=False)
+        self.conv_1x1_output = nn.Conv2d(depth * 6, out_channel, 1)
         self.relu = nn.ReLU(inplace=True)
 
     def forward(self, x):
-        size = x.shape[2:]
-
-        p1 = self.pool(x)
-        p1 = self.conv(p1)
-
-        d0 = self.atrous_block1(x)
-        d1 = self.atrous_block6(x)
-        d2 = self.atrous_block12(x)
-        d3 = self.atrous_block18(x)
-        d4 = self.atrous_block21(x)
-        
-        # Attention mechanism: apply sigmoid attention to atrous branches
-        att = torch.sigmoid(self.attention(torch.cat([d1, d2, d3, d4], 1)))
-        d1 = d1 + d1 * att[:, 0].unsqueeze(1)
-        d2 = d2 + d2 * att[:, 1].unsqueeze(1)
-        d3 = d3 + d3 * att[:, 2].unsqueeze(1)
-        d4 = d4 + d4 * att[:, 3].unsqueeze(1)
-
-        net = self.conv_1x1_output(torch.cat([d0, d1, d2, d3, d4, p1], dim=1))
-        out = self.relu(net)
-
-        return out
+        pooled = self.conv(self.pool(x))
+        atrous = [conv(x) for conv in self.atrous_convs]
+        weights = torch.sigmoid(self.attention(torch.cat(atrous, dim=1)))
+        atrous = [branch * (1 + weights[:, i:i + 1]) for i, branch in enumerate(atrous)]
+        return self.relu(self.conv_1x1_output(torch.cat([self.point_conv(x), *atrous, pooled], dim=1)))
 
 
 class MCT(nn.Module):
+    """Transformer branch of the MSAGHNet bottleneck (global self-attention).
+
+    Every spatial position is one token. A learned position embedding and a
+    class token are added; the class token is dropped at the end.
     """
-    Multi-scale Convolutional Transformer (MCT) module.
-    Adapted from MSAGHNet (components.py) for bottleneck processing.
-    
-    Architecture:
-    - Linear projection (patch embedding)
-    - Positional embedding + CLS token
-    - 12 stacked Transformer layers
-    - Reshape back to spatial (no upsampling - maintains input size)
-    
-    Note: For bottleneck use, we don't do upsampling (unlike original MCT which upsamples).
-    """
-    def __init__(self, *, image_size, patch_size, dim, depth, heads, mlp_dim, channels=768, dim_head=64, dropout=0.,
-                 emb_dropout=0.):
+
+    def __init__(self, *, image_size, dim, depth, heads, mlp_dim, dim_head=64, dropout=0., emb_dropout=0.):
         super().__init__()
-        from einops import rearrange, repeat
-        from einops.layers.torch import Rearrange
-        
-        image_height, image_width = pair(image_size)
-        patch_height, patch_width = pair(patch_size)
-
-        assert image_height % patch_height == 0 and image_width % patch_width == 0, 'Image dimensions must be divisible by the patch size.'
-
-        num_patches = (image_height // patch_height) * (image_width // patch_width)
-        patch_dim = channels * patch_height * patch_width
-
-        self.to_patch_embedding = nn.Sequential(
-            Rearrange('b c (h p1) (w p2) -> b (h w) (p1 p2 c)', p1=patch_height, p2=patch_width),
-            nn.Linear(patch_dim, dim),
-        )
-
-        self.pos_embedding = nn.Parameter(torch.randn(1, num_patches + 1, dim))
-        self.cls_token = nn.Parameter(torch.randn(1, 1, dim))
+        height, width = pair(image_size)
+        self.to_patch_embedding = nn.Sequential(Rearrange('b c h w -> b (h w) c'), nn.Linear(dim, dim))
+        self.pos_embedding = nn.Parameter(torch.zeros(1, height * width + 1, dim))
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, dim))
+        trunc_normal_(self.pos_embedding, std=.02)
+        trunc_normal_(self.cls_token, std=.02)
         self.dropout = nn.Dropout(emb_dropout)
-
         self.transformer = Transformer(dim, depth, heads, dim_head, mlp_dim, dropout)
+        self.norm = nn.LayerNorm(dim)
+        self.out = Rearrange('b (h w) c -> b c h w', h=height, w=width)
 
-        # Reshape back to spatial (no upsampling for bottleneck)
-        self.out = Rearrange("b (h w) c->b c h w", h=image_height // patch_height, w=image_width // patch_width)
-
-    def forward(self, img):
-        from einops import repeat
-        # Linear projection: convert spatial to tokens
-        x = self.to_patch_embedding(img)
-        b, n, _ = x.shape
-        # Add CLS token
-        cls_tokens = repeat(self.cls_token, '1 1 d -> b 1 d', b=b)
-        x = torch.cat((cls_tokens, x), dim=1)
-        x += self.pos_embedding[:, :(n + 1)]
-        x = self.dropout(x)
-        # Process through Transformer
-        x = self.transformer(x)
-
-        # Remove CLS token
-        output = x[:, 1:, :]
-        # Reshape back to spatial (maintains input spatial size)
-        output = self.out(output)
-
-        return output
+    def forward(self, x):
+        x = self.to_patch_embedding(x)
+        x = torch.cat([repeat(self.cls_token, '1 1 d -> b 1 d', b=x.shape[0]), x], dim=1)
+        x = self.transformer(self.dropout(x + self.pos_embedding))
+        return self.out(self.norm(x)[:, 1:])
 
 
 class MSFAMCTHybridBottleneck(nn.Module):
+    """MSFA and MCT in parallel, fused and added to the input tokens.
+
+    (B, L, C) -> (B, L, C). The residual keeps the encoder feature available
+    while the twelve randomly initialised transformer layers are still learning.
     """
-    Hybrid MSFA + MCT Bottleneck for token-based processing.
-    Adapted from MSAGHNet paper (Fig. 3).
-    
-    Architecture:
-    1. Convert tokens to spatial format
-    2. Process in parallel:
-       - MSFA: Multi-scale atrous convolutions
-       - MCT: Multi-scale Convolutional Transformer
-    3. Concat both branches + ReLU
-    4. Convert back to tokens
-    
-    Input: [B, L, C] tokens where L = (H/32) * (W/32), C = 768
-    Output: [B, L, C] tokens
-    """
-    def __init__(self, img_size=224, dim=768, use_groupnorm=False):
+
+    def __init__(self, img_size=224, dim=768):
         super().__init__()
-        
-        # Spatial size at bottleneck (H/32, W/32)
-        spatial_size = img_size // 32
-        
-        # MSFA module (expects spatial input [B, C, H, W])
+        self.norm = nn.LayerNorm(dim)
         self.msfa = MSFA(ch_in=dim, out_channel=dim)
-        
-        # MCT module (expects spatial input [B, C, H, W])
-        # MCT uses depth=12, heads=16, mlp_dim=1024 (from MSAGHNet)
-        # For bottleneck, use patch_size=1 (each pixel is a patch) since spatial_size is small (e.g., 7x7)
-        # This ensures spatial_size is divisible by patch_size
-        patch_size = 1 if spatial_size < 8 else 8  # Use patch_size=1 for small spatial sizes
-        
-        self.mct = MCT(
-            image_size=spatial_size,
-            patch_size=patch_size,
-            dim=dim,
-            depth=12,
-            heads=16,
-            mlp_dim=1024,
-            channels=dim,
-            dim_head=64,
-            dropout=0.1,
-            emb_dropout=0.1
-        )
-        
-        # Fusion: concat + ReLU
-        self.fusion = nn.Sequential(
-            nn.Conv2d(dim * 2, dim, kernel_size=1, stride=1, padding=0, bias=True),
-            nn.ReLU(inplace=True)
-        )
-    
+        self.mct = MCT(image_size=img_size // 32, dim=dim, depth=12, heads=16, mlp_dim=1024,
+                       dim_head=64, dropout=0.1, emb_dropout=0.1)
+        self.fusion = nn.Conv2d(dim * 2, dim, kernel_size=1)
+
     def forward(self, tokens):
-        """
-        Forward pass: tokens -> spatial -> MSFA + MCT -> spatial -> tokens
-        
-        Args:
-            tokens: [B, L, C] where L = (H/32) * (W/32), C = 768
-            
-        Returns:
-            tokens: [B, L, C] processed tokens
-        """
-        B, L, C = tokens.shape
-        
-        # Convert tokens to spatial format
-        h = w = int(L ** 0.5)
-        spatial = tokens.view(B, h, w, C)
-        spatial = spatial.permute(0, 3, 1, 2)  # [B, C, H, W]
-        
-        # Process in parallel: MSFA and MCT
-        msfa_out = self.msfa(spatial)  # [B, C, H, W]
-        mct_out = self.mct(spatial)    # [B, C, H, W]
-        
-        # Concat both branches
-        concat = torch.cat([msfa_out, mct_out], dim=1)  # [B, 2*C, H, W]
-        
-        # Fusion: 1x1 conv + ReLU
-        fused = self.fusion(concat)  # [B, C, H, W]
-        
-        # Convert back to tokens
-        fused = fused.permute(0, 2, 3, 1)  # [B, H, W, C]
-        tokens_out = fused.reshape(B, L, C)  # [B, L, C]
-        
-        return tokens_out
+        spatial = tokens_to_map(self.norm(tokens))
+        fused = self.fusion(torch.cat([self.msfa(spatial), self.mct(spatial)], dim=1))
+        return tokens + map_to_tokens(fused)
+
+
+class MultiScaleTokenAggregation(nn.Module):
+    """Add context from all encoder scales to the bottleneck tokens.
+
+    Finer scales are averaged down to the bottleneck resolution. Bilinear
+    interpolation would look at only four of the 64 source pixels at H/4.
+    """
+
+    def __init__(self, dims):
+        super().__init__()
+        self.projections = nn.ModuleList([nn.Linear(dim, dims[-1]) for dim in dims])
+        self.fusion = nn.Linear(dims[-1] * len(dims), dims[-1])
+
+    def forward(self, features):
+        size = tokens_to_map(features[-1]).shape[2:]
+        projected = [
+            projection(map_to_tokens(F.adaptive_avg_pool2d(tokens_to_map(feature), size)))
+            for projection, feature in zip(self.projections, features)
+        ]
+        return features[-1] + self.fusion(torch.cat(projected, dim=-1))
 
 
 # ============================================================================
@@ -799,9 +638,10 @@ class SEModule(nn.Module):
     def __init__(self, channels, reduction=16):
         super(SEModule, self).__init__()
         self.avg_pool = nn.AdaptiveAvgPool2d(1)
-        self.fc1 = nn.Conv2d(channels, channels // reduction, kernel_size=1, padding=0)
+        reduced = max(8, channels // reduction)
+        self.fc1 = nn.Conv2d(channels, reduced, kernel_size=1, padding=0)
         self.relu = nn.ReLU(inplace=True)
-        self.fc2 = nn.Conv2d(channels // reduction, channels, kernel_size=1, padding=0)
+        self.fc2 = nn.Conv2d(reduced, channels, kernel_size=1, padding=0)
         self.sigmoid = nn.Sigmoid()
 
     def forward(self, input):
@@ -816,7 +656,7 @@ class SEModule(nn.Module):
 class SE_MSFE(nn.Module):
     """
     SE-MSFE (Squeeze-and-Excitation Multi-Scale Feature Extraction) Module.
-    Adapted from MSAGHNet paper (components.py) to replace standard conv operations in MBConv blocks.
+    Adapted from MSAGHNet paper (components.py) to replace a depthwise convolution.
     
     Architecture (from MSAGHNet paper Fig. 2):
     1. W_e: 3x3 conv + BN + ReLU
@@ -907,173 +747,98 @@ class SE_MSFE(nn.Module):
         return out
 
 
-class EfficientNetEncoder(nn.Module):
+class _TimmEncoder(nn.Module):
+    """ImageNet-pretrained timm backbone that returns its H/4 ... H/32 features.
+
+    With ``with_stem_feature`` the H/2 feature is returned first as well.
     """
-    EfficientNet encoder with feature extraction at multiple scales using timm.
-    Supports optional SE-MSFE replacement of MBConv block conv operations.
-    
-    NOTE: EfficientNet-B4 Architecture Comparison:
-    - Network Model Encoder: Uses actual EfficientNet-B4 architecture from timm
-      (tf_efficientnet_b4_ns with MBConv blocks, depthwise separable convolutions, etc.)
-      This is the REAL EfficientNet-B4 encoder architecture.
-    
-    - Hybrid2 Model Decoder: Uses "EfficientNet-B4" channel configuration but NOT the architecture.
-      The decoder uses SimpleDecoderBlock (Conv2d + BatchNorm + ReLU), which is a simple CNN decoder.
-      The "B4" name refers to the channel configuration (decoder_channels=[256, 128, 64, 32]),
-      not the EfficientNet architecture itself.
-    
-    They are NOT the same - Network uses real EfficientNet-B4 encoder, Hybrid2 uses simple CNN decoder
-    with EfficientNet-B4 channel configuration.
-    """
-    def __init__(self, model_name='tf_efficientnet_b4_ns', pretrained=True, freeze_bn=False, 
-                 use_se_msfe=False, use_groupnorm=False):
+
+    def __init__(self, model_name, pretrained=True, with_stem_feature=False):
         super().__init__()
-        
-        self.use_se_msfe = use_se_msfe
-        self.use_groupnorm = use_groupnorm
-        
-        # Load pretrained EfficientNet using timm
         self.backbone = timm.create_model(
-            model_name, 
-            pretrained=pretrained, 
-            features_only=True, 
-            out_indices=(1, 2, 3, 4)
+            model_name,
+            pretrained=pretrained,
+            features_only=True,
+            out_indices=(0, 1, 2, 3, 4) if with_stem_feature else (1, 2, 3, 4),
         )
-        
-        # Get channel dimensions for different stages from timm
-        self.stage_channels = self.backbone.feature_info.channels()
-        
-        # Replace MBConv blocks with SE-MSFE if requested
+        channels = self.backbone.feature_info.channels()
+        self.stem_channels = channels[0] if with_stem_feature else None
+        self.stage_channels = channels[-4:]
+
+    def new_modules(self):
+        """Modules that were added to the backbone and are not pretrained."""
+        return []
+
+    def unfreeze_groups(self):
+        """Backbone parts ordered from the deepest stage to the stem."""
+        raise NotImplementedError
+
+    def forward(self, x):
+        return self.backbone(x)
+
+
+class EfficientNetEncoder(_TimmEncoder):
+    """EfficientNet encoder, optionally with SE-MSFE in its first stage.
+
+    SE-MSFE replaces the depthwise convolution of the DepthwiseSeparableConv
+    blocks, which timm only uses in the first stage (two blocks at H/2 for B4).
+    The MBConv blocks of the later stages stay as they are: SE-MSFE uses
+    standard convolutions on the expanded channels, which would multiply the
+    parameter count there and discard most of the pretrained weights.
+    """
+
+    def __init__(self, model_name='tf_efficientnet_b4_ns', pretrained=True,
+                 use_se_msfe=False, use_groupnorm=False, with_stem_feature=False):
+        super().__init__(model_name, pretrained, with_stem_feature)
         if use_se_msfe:
-            self._replace_mbconv_with_se_msfe()
-        
-        # Freeze batch normalization layers if specified
-        if freeze_bn:
-            for m in self.backbone.modules():
-                if isinstance(m, nn.BatchNorm2d):
-                    m.eval()
-                    m.track_running_stats = False
-    
-    def _replace_mbconv_with_se_msfe(self):
-        """
-        Replace MBConv block conv operations with SE-MSFE modules.
-        This modifies the encoder in-place to use SE-MSFE instead of standard MBConv operations.
-        
-        Strategy: Replace the conv_dw (depthwise conv) in each DepthwiseSeparableConv module
-        with SE-MSFE, which provides multi-scale feature extraction with atrous convolutions.
-        
-        Note: timm's EfficientNet uses DepthwiseSeparableConv which has conv_dw and conv_pw.
-        """
-        # Recursively find all DepthwiseSeparableConv modules (timm's MBConv equivalent)
-        def find_depthwise_separable_convs(module, conv_modules):
-            """Recursively find all DepthwiseSeparableConv modules"""
-            module_type = type(module).__name__
-            if 'DepthwiseSeparableConv' in module_type and hasattr(module, 'conv_dw'):
-                conv_modules.append(module)
-            for child in module.children():
-                find_depthwise_separable_convs(child, conv_modules)
-        
-        depthwise_convs = []
-        find_depthwise_separable_convs(self.backbone, depthwise_convs)
-        
-        if len(depthwise_convs) == 0:
-            print("⚠️  Warning: No DepthwiseSeparableConv modules found in EfficientNet. SE-MSFE not applied.")
-            return
-        
-        # Replace each DepthwiseSeparableConv's conv_dw with SE-MSFE
-        # Structure: conv_dw (depthwise) -> conv_pw (pointwise)
-        replaced_count = 0
-        for conv_module in depthwise_convs:
-            # Get channels from conv_dw
-            conv_dw = conv_module.conv_dw
-            if isinstance(conv_dw, nn.Conv2d):
-                in_channels = conv_dw.in_channels
-                out_channels = conv_dw.out_channels
-                original_stride = conv_dw.stride[0] if isinstance(conv_dw.stride, (tuple, list)) else conv_dw.stride
-            elif isinstance(conv_dw, nn.Sequential):
-                # Find the conv layer in Sequential
-                for layer in conv_dw:
-                    if isinstance(layer, nn.Conv2d):
-                        in_channels = layer.in_channels
-                        out_channels = layer.out_channels
-                        original_stride = layer.stride[0] if isinstance(layer.stride, (tuple, list)) else layer.stride
-                        break
-                else:
-                    continue
-            else:
-                continue
-            
-            # Create SE-MSFE module to replace conv_dw
-            # SE-MSFE maintains same input/output channels
-            se_msfe = SE_MSFE(ch_in=in_channels, ch_out=out_channels, 
-                             use_groupnorm=self.use_groupnorm)
-            
-            # Handle stride: SE-MSFE W_e needs to match original stride for downsampling
-            if original_stride > 1:
-                # Modify W_e's first conv to have the correct stride
-                se_msfe.W_e[0].stride = (original_stride, original_stride)
-                # Adjust padding for stride > 1 (maintain output size)
-                if original_stride == 2:
-                    se_msfe.W_e[0].padding = (1, 1)
-            
-            # Replace conv_dw with SE-MSFE
-            conv_module.conv_dw = se_msfe
-            replaced_count += 1
-        
-        if replaced_count > 0:
-            print(f"✓ Replaced {replaced_count} DepthwiseSeparableConv.conv_dw operations with SE-MSFE")
-        else:
-            print("⚠️  Warning: No DepthwiseSeparableConv modules were replaced. SE-MSFE may not be applied correctly.")
-    
-    def forward(self, x):
-        # Extract features at different stages
-        features = self.backbone(x)
-        return features  # Return 4 feature maps
+            self._insert_se_msfe(use_groupnorm)
+
+    def _insert_se_msfe(self, use_groupnorm):
+        targets = [m for m in self.backbone.modules() if type(m).__name__ == 'DepthwiseSeparableConv']
+        if not targets:
+            raise ValueError("SE-MSFE needs DepthwiseSeparableConv blocks, but this backbone has none")
+        for block in targets:
+            conv = block.conv_dw
+            se_msfe = SE_MSFE(conv.in_channels, conv.out_channels, use_groupnorm=use_groupnorm)
+            se_msfe.W_e[0].stride = conv.stride
+            block.conv_dw = se_msfe
+        print(f"SE-MSFE replaces the depthwise convolution of {len(targets)} first-stage blocks")
+
+    def new_modules(self):
+        return [m for m in self.backbone.modules() if isinstance(m, SE_MSFE)]
+
+    def unfreeze_groups(self):
+        return list(self.backbone.blocks)[::-1] + [nn.ModuleList([self.backbone.conv_stem, self.backbone.bn1])]
 
 
-class ResNet50Encoder(nn.Module):
-    """
-    ResNet-50 encoder with feature extraction at multiple scales using timm.
-    
-    ResNet-50 is a standard CNN encoder that provides good feature representations
-    for segmentation tasks. It uses residual connections and has been widely used
-    in computer vision tasks.
-    """
-    def __init__(self, model_name='resnet50', pretrained=True, freeze_bn=False):
-        super().__init__()
-        
-        # Load pretrained ResNet-50 using timm
-        self.backbone = timm.create_model(
-            model_name, 
-            pretrained=pretrained, 
-            features_only=True, 
-            out_indices=(1, 2, 3, 4)
-        )
-        
-        # Freeze batch normalization layers if specified
-        if freeze_bn:
-            for m in self.backbone.modules():
-                if isinstance(m, nn.BatchNorm2d):
-                    m.eval()
-                    m.track_running_stats = False
-        
-        # Get channel dimensions for different stages from timm
-        self.stage_channels = self.backbone.feature_info.channels()
-    
-    def forward(self, x):
-        # Extract features at different stages
-        features = self.backbone(x)
-        return features  # Return 4 feature maps
+class ResNet50Encoder(_TimmEncoder):
+    """ResNet-50 encoder."""
+
+    def __init__(self, model_name='resnet50', pretrained=True, with_stem_feature=False):
+        super().__init__(model_name, pretrained, with_stem_feature)
+
+    def unfreeze_groups(self):
+        net = self.backbone
+        return [net.layer4, net.layer3, net.layer2, net.layer1, nn.ModuleList([net.conv1, net.bn1])]
 
 
 class SmartSkipConnectionTransformer(nn.Module):
+    """Attention-based skip fusion.
+
+    The encoder tokens (query) attend to the decoder tokens (key and value), so
+    fine encoder detail is enriched with the semantic context of the decoder
+    before both are concatenated and fused. The result is added to the decoder
+    tokens.
+    """
+
     def __init__(self, encoder_dim, decoder_dim, num_heads=8, dropout=0.1):
         super().__init__()
         self.align = nn.Sequential(
             nn.Linear(encoder_dim, decoder_dim),
             nn.LayerNorm(decoder_dim),
-            nn.GELU()
+            nn.GELU(),
         )
+        self.norm_context = nn.LayerNorm(decoder_dim)
         self.attention = nn.MultiheadAttention(
             embed_dim=decoder_dim, num_heads=num_heads, dropout=dropout, batch_first=True
         )
@@ -1085,974 +850,484 @@ class SmartSkipConnectionTransformer(nn.Module):
             nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(decoder_dim * 4, decoder_dim),
-            nn.LayerNorm(decoder_dim)
+            nn.LayerNorm(decoder_dim),
         )
 
     def forward(self, encoder_tokens, decoder_tokens):
-        B_enc, L_enc, _ = encoder_tokens.shape
-        B_dec, L_dec, dec_dim = decoder_tokens.shape
-        skip_tokens = self.align(encoder_tokens)
-        skip_enhanced, _ = self.attention(skip_tokens, skip_tokens, skip_tokens)
-        skip_tokens = self.norm_attn(skip_tokens + self.dropout(skip_enhanced))
-        if L_enc != L_dec:
-            h_enc = w_enc = int(L_enc ** 0.5)
-            h_dec = w_dec = int(L_dec ** 0.5)
-            skip_tokens_2d = skip_tokens.view(B_enc, h_enc, w_enc, dec_dim).permute(0, 3, 1, 2)
-            skip_tokens_2d = torch.nn.functional.interpolate(skip_tokens_2d, size=(h_dec, w_dec), mode='bilinear', align_corners=False)
-            skip_tokens = skip_tokens_2d.permute(0, 2, 3, 1).reshape(B_dec, L_dec, dec_dim)
-        fused = torch.cat([decoder_tokens, skip_tokens], dim=-1)
-        fused_output = self.fuse(fused)
-        # Add residual connection for stable gradient flow (ResNet/Transformer style)
-        return decoder_tokens + fused_output
+        skip = self.align(encoder_tokens)
+        context = self.norm_context(decoder_tokens)
+        # need_weights=False selects the memory-efficient attention kernels.
+        # At H/4 the full attention matrix has 3136 x 3136 entries per head.
+        attended, _ = self.attention(skip, context, context, need_weights=False)
+        skip = self.norm_attn(skip + self.dropout(attended))
+        return decoder_tokens + self.fuse(torch.cat([decoder_tokens, skip], dim=-1))
 
 
 class SimpleSkipConnectionTransformer(nn.Module):
+    """Project the encoder tokens, concatenate with the decoder tokens, fuse.
+
+    The output feeds the residual path of the Swin blocks, so there is no
+    activation after the last norm (a ReLU there would discard its negative half).
     """
-    Simple skip connection for transformer tokens: Project encoder tokens and concatenate.
-    Matches hybrid2's SimpleSkipConnection pattern but works with tokens instead of CNN features.
-    
-    Pattern (matching hybrid2):
-    1. Project encoder tokens: Linear → LayerNorm → ReLU
-    2. Concatenate: [decoder_tokens, encoder_proj_tokens]
-    3. Fuse: Linear (equivalent to Conv3x3) → LayerNorm → ReLU
-    """
-    def __init__(self, encoder_dim, decoder_dim, use_groupnorm=False):
+
+    def __init__(self, encoder_dim, decoder_dim):
         super().__init__()
-        self.encoder_dim = encoder_dim
-        self.decoder_dim = decoder_dim
-        
-        # Project encoder tokens to decoder dimension (equivalent to Conv1x1 in hybrid2)
         self.proj = nn.Sequential(
             nn.Linear(encoder_dim, decoder_dim, bias=False),
             nn.LayerNorm(decoder_dim),
-            nn.ReLU(inplace=True)
+            nn.GELU(),
         )
-        
-        # Fuse concatenated tokens (equivalent to Conv3x3 in hybrid2)
         self.fuse = nn.Sequential(
             nn.Linear(decoder_dim * 2, decoder_dim, bias=False),
             nn.LayerNorm(decoder_dim),
-            nn.ReLU(inplace=True)
         )
-    
+
     def forward(self, encoder_tokens, decoder_tokens):
-        """
-        Args:
-            encoder_tokens: (B, L_enc, encoder_dim) - Encoder tokens
-            decoder_tokens: (B, L_dec, decoder_dim) - Decoder tokens
-            
-        Returns:
-            fused: (B, L_dec, decoder_dim) - Fused tokens
-        """
-        B_enc, L_enc, enc_dim = encoder_tokens.shape
-        B_dec, L_dec, dec_dim = decoder_tokens.shape
-        
-        # Project encoder tokens to decoder dimension
-        encoder_proj = self.proj(encoder_tokens)  # (B_enc, L_enc, decoder_dim)
-        
-        # Handle spatial size mismatch (if encoder and decoder have different resolutions)
-        if L_enc != L_dec:
-            h_enc = w_enc = int(L_enc ** 0.5)
-            h_dec = w_dec = int(L_dec ** 0.5)
-            
-            # Reshape to spatial format
-            encoder_proj_2d = encoder_proj.view(B_enc, h_enc, w_enc, dec_dim)
-            encoder_proj_2d = encoder_proj_2d.permute(0, 3, 1, 2)  # (B, C, H, W)
-            
-            # Interpolate to match decoder spatial size
-            encoder_proj_2d = torch.nn.functional.interpolate(
-                encoder_proj_2d, size=(h_dec, w_dec), mode='bilinear', align_corners=False
-            )
-            
-            # Reshape back to tokens
-            encoder_proj_2d = encoder_proj_2d.permute(0, 2, 3, 1)  # (B, H, W, C)
-            encoder_proj = encoder_proj_2d.reshape(B_dec, L_dec, dec_dim)
-        
-        # Concatenate along feature dimension (equivalent to channel dim in CNN)
-        fused = torch.cat([decoder_tokens, encoder_proj], dim=-1)  # (B, L_dec, decoder_dim * 2)
-        
-        # Fuse with Linear → LayerNorm → ReLU (equivalent to Conv3x3 → Norm → ReLU)
-        fused = self.fuse(fused)  # (B, L_dec, decoder_dim)
-        
-        return fused
+        return self.fuse(torch.cat([decoder_tokens, self.proj(encoder_tokens)], dim=-1))
 
-
-# ============================================================================
-# GCFF (Global Context Feature Fusion) Module Components
-# ============================================================================
-# These are adapted from components.py to work with the token-based decoder
 
 class ContextBlock(nn.Module):
-    """Global Context Block for GCFF - adapted from components.py"""
-    def __init__(self, inplanes, ratio, pooling_type='att',
-                 fusion_types=('channel_add',)):
-        super(ContextBlock, self).__init__()
-        valid_fusion_types = ['channel_add', 'channel_mul']
+    """Global context block (GCNet): attention pooling and a channel-wise bias."""
 
-        assert pooling_type in ['avg', 'att']
-        assert isinstance(fusion_types, (list, tuple))
-        assert all([f in valid_fusion_types for f in fusion_types])
-        assert len(fusion_types) > 0, 'at least one fusion should be used'
+    def __init__(self, inplanes, ratio):
+        super().__init__()
+        planes = int(inplanes * ratio)
+        self.conv_mask = nn.Conv2d(inplanes, 1, kernel_size=1)
+        self.channel_add_conv = nn.Sequential(
+            nn.Conv2d(inplanes, planes, kernel_size=1),
+            nn.LayerNorm([planes, 1, 1]),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(planes, inplanes, kernel_size=1),
+        )
 
-        self.inplanes = inplanes
-        self.ratio = ratio
-        self.planes = int(inplanes * ratio)
-        self.pooling_type = pooling_type
-        self.fusion_types = fusion_types
-
-        if pooling_type == 'att':
-            self.conv_mask = nn.Conv2d(inplanes, 1, kernel_size=1)
-            self.softmax = nn.Softmax(dim=2)
-        else:
-            self.avg_pool = nn.AdaptiveAvgPool2d(1)
-        if 'channel_add' in fusion_types:
-            self.channel_add_conv = nn.Sequential(
-                nn.Conv2d(self.inplanes, self.planes, kernel_size=1),
-                nn.LayerNorm([self.planes, 1, 1]),
-                nn.ReLU(inplace=True),
-                nn.Conv2d(self.planes, self.inplanes, kernel_size=1))
-        else:
-            self.channel_add_conv = None
-        if 'channel_mul' in fusion_types:
-            self.channel_mul_conv = nn.Sequential(
-                nn.Conv2d(self.inplanes, self.planes, kernel_size=1),
-                nn.LayerNorm([self.planes, 1, 1]),
-                nn.ReLU(inplace=True),
-                nn.Conv2d(self.planes, self.inplanes, kernel_size=1))
-        else:
-            self.channel_mul_conv = None
-
-    def spatial_pool(self, x):
-        batch, channel, height, width = x.size()
-        if self.pooling_type == 'att':
-            input_x = x
-            # [N, C, H * W]
-            input_x = input_x.view(batch, channel, height * width)
-            # [N, 1, C, H * W]
-            input_x = input_x.unsqueeze(1)
-            # [N, 1, H, W]
-            context_mask = self.conv_mask(x)
-            # [N, 1, H * W]
-            context_mask = context_mask.view(batch, 1, height * width)
-            # [N, 1, H * W]
-            context_mask = self.softmax(context_mask)
-            # [N, 1, H * W, 1]
-            context_mask = context_mask.unsqueeze(3)
-            # [N, 1, C, 1]
-            context = torch.matmul(input_x, context_mask)
-            # [N, C, 1, 1]
-            context = context.view(batch, channel, 1, 1)
-        else:
-            # [N, C, 1, 1]
-            context = self.avg_pool(x)
-        return context
+    def reset_parameters(self):
+        # As in GCNet: a gentle attention mask, and a block that starts as identity.
+        nn.init.kaiming_normal_(self.conv_mask.weight, mode='fan_in')
+        nn.init.zeros_(self.conv_mask.bias)
+        nn.init.zeros_(self.channel_add_conv[-1].weight)
+        nn.init.zeros_(self.channel_add_conv[-1].bias)
 
     def forward(self, x):
-        # [N, C, 1, 1]
-        context = self.spatial_pool(x)
-        out = x
-        if self.channel_mul_conv is not None:
-            # [N, C, 1, 1]
-            channel_mul_term = torch.sigmoid(self.channel_mul_conv(context))
-            out = out * channel_mul_term
-        if self.channel_add_conv is not None:
-            # [N, C, 1, 1]
-            channel_add_term = self.channel_add_conv(context)
-            out = out + channel_add_term
-        return out
+        mask = self.conv_mask(x).flatten(2).softmax(dim=-1)                  # (B, 1, HW)
+        context = torch.matmul(x.flatten(2), mask.transpose(1, 2))           # (B, C, 1)
+        return x + self.channel_add_conv(context.unsqueeze(-1))
 
 
 class CAMLayer(nn.Module):
-    """Channel Attention Module for GCFF - adapted from components.py"""
-    def __init__(self, channel, reduction=8):
-        super(CAMLayer, self).__init__()
+    """Channel attention from max- and average-pooled descriptors."""
 
-        # channel attention 压缩H,W为1
+    def __init__(self, channel, reduction=8):
+        super().__init__()
         self.max_pool = nn.AdaptiveMaxPool2d(1)
         self.avg_pool = nn.AdaptiveAvgPool2d(1)
-
-        # shared MLP
         self.mlp = nn.Sequential(
             nn.Conv2d(channel, channel // reduction, 1, bias=False),
             nn.ReLU(inplace=True),
-            nn.Conv2d(channel // reduction, channel, 1, bias=False)
+            nn.Conv2d(channel // reduction, channel, 1, bias=False),
         )
-        self.sigmoid = nn.Sigmoid()
 
     def forward(self, x):
-        x1 = x
-        max_out = self.mlp(self.max_pool(x))
-        avg_out = self.mlp(self.avg_pool(x))
-        channel_out = self.sigmoid(max_out + avg_out)
-        channel_x = channel_out * x
-
-        return channel_x
+        return x * torch.sigmoid(self.mlp(self.max_pool(x)) + self.mlp(self.avg_pool(x)))
 
 
 class GCFFSkipConnectionTransformer(nn.Module):
+    """Global Context Feature Fusion skip connection, adapted from MSAGHNet (Fig. 4).
+
+    F = ReLU(W_e(encoder) + W_d(decoder)); output = psi(GC(F) + CA(F)) + W_e(encoder).
     """
-    GCFF (Global Context Feature Fusion) Skip Connection for transformer tokens.
-    Adapted from MSAGHNet's GCFF_block (components.py) to work with token-based decoder.
-    
-    Architecture (from MSAGHNet paper Fig. 4):
-    1. Project encoder (W_e: 1x1 conv) and decoder (W_d: Upsample + 1x1 conv) features
-    2. Add + ReLU → F
-    3. Global context path: ContextBlock (attention pooling + MLP)
-    4. Channel attention path: CAMLayer (max/avg pool + MLP)
-    5. Concat both paths → psi (1x1 conv + ReLU)
-    6. Add back to encoder: out = psi(...) + e1
-    
-    This module handles token-to-spatial conversion internally.
-    """
-    def __init__(self, encoder_dim, decoder_dim, ch_out, use_groupnorm=False):
+
+    def __init__(self, encoder_dim, decoder_dim, use_groupnorm=False):
         super().__init__()
-        self.encoder_dim = encoder_dim
-        self.decoder_dim = decoder_dim
-        self.ch_out = ch_out
-        
-        # W_e: Project encoder tokens to output dimension (1x1 conv equivalent)
-        # Convert to spatial, apply conv, convert back
-        self.W_e = nn.Sequential(
-            nn.Conv2d(encoder_dim, ch_out, kernel_size=1, stride=1, padding=0, bias=True),
-            nn.BatchNorm2d(ch_out) if not use_groupnorm else get_norm_layer(ch_out, 'group')
-        )
-        
-        # W_d: Project decoder tokens (1x1 conv)
-        # Note: We handle upsampling separately to match encoder resolution
-        self.W_d_conv = nn.Conv2d(decoder_dim, ch_out, kernel_size=1, stride=1, padding=0, bias=True)
-        self.W_d_norm = nn.BatchNorm2d(ch_out) if not use_groupnorm else get_norm_layer(ch_out, 'group')
-        
+        norm_type = 'group' if use_groupnorm else 'batch'
+        self.W_e = nn.Sequential(nn.Conv2d(encoder_dim, decoder_dim, 1), get_norm_layer(decoder_dim, norm_type))
+        self.W_d = nn.Sequential(nn.Conv2d(decoder_dim, decoder_dim, 1), get_norm_layer(decoder_dim, norm_type))
         self.relu = nn.ReLU(inplace=True)
-        
-        # Global Context Block (attention-based pooling + MLP)
-        self.gc = ContextBlock(inplanes=ch_out, ratio=1. / 8., pooling_type='att')
-        
-        # Channel Attention Module
-        self.ca = CAMLayer(ch_out)
-        
-        # Psi: Final fusion (1x1 conv + ReLU)
-        self.psi = nn.Sequential(
-            nn.Conv2d(ch_out, ch_out, kernel_size=1, stride=1, padding=0, bias=True),
-            nn.ReLU()
-        )
-    
+        self.gc = ContextBlock(decoder_dim, ratio=1. / 8.)
+        self.ca = CAMLayer(decoder_dim)
+        self.psi = nn.Sequential(nn.Conv2d(decoder_dim, decoder_dim, 1), nn.ReLU(inplace=True))
+
     def forward(self, encoder_tokens, decoder_tokens):
-        """
-        GCFF forward pass: Fuses encoder feature Ei with upsampled decoder feature Di-1.
-        
-        Args:
-            encoder_tokens: (B, L_enc, encoder_dim) - Encoder tokens (Ei) at resolution H/2^i
-            decoder_tokens: (B, L_dec, decoder_dim) - Decoder tokens (Di-1) at resolution H/2^(i-1), already upsampled
-            
-        Returns:
-            fused: (B, L_enc, ch_out) - Fused tokens at encoder resolution (H/2^i)
-        """
-        B_enc, L_enc, enc_dim = encoder_tokens.shape
-        B_dec, L_dec, dec_dim = decoder_tokens.shape
-        
-        # Convert encoder tokens to spatial format
-        h_enc = w_enc = int(L_enc ** 0.5)
-        encoder_spatial = encoder_tokens.view(B_enc, h_enc, w_enc, enc_dim)
-        encoder_spatial = encoder_spatial.permute(0, 3, 1, 2)  # (B, C, H, W)
-        
-        # Convert decoder tokens to spatial format
-        h_dec = w_dec = int(L_dec ** 0.5)
-        decoder_spatial = decoder_tokens.view(B_dec, h_dec, w_dec, dec_dim)
-        decoder_spatial = decoder_spatial.permute(0, 3, 1, 2)  # (B, C, H, W)
-        
-        # Apply GCFF in spatial domain (following MSAGHNet GCFF_block from components.py)
-        # Step 1: Project encoder (W_e: 1x1 conv)
-        e1 = self.W_e(encoder_spatial)  # (B, ch_out, H_enc, W_enc)
-        
-        # Step 1b: Handle decoder - if decoder is at higher resolution, downsample first
-        # Then project (W_d: 1x1 conv) - matching original GCFF_block where W_d upsamples
-        # but in our case decoder is already upsampled, so we just need to match encoder size
-        if h_dec != h_enc or w_dec != w_enc:
-            # Decoder is at higher resolution, downsample to encoder resolution
-            decoder_spatial = F.interpolate(
-                decoder_spatial, size=(h_enc, w_enc), mode='bilinear', align_corners=False
-            )
-        
-        # Project decoder features
-        d1 = self.W_d_conv(decoder_spatial)  # (B, ch_out, H_enc, W_enc)
-        d1 = self.W_d_norm(d1)
-        
-        # Step 2: Add + ReLU → F
-        x1 = self.relu(e1 + d1)  # (B, ch_out, H, W)
-        
-        # Step 3: Global context path (ContextBlock: attention pooling + MLP)
-        gc_out = self.gc(x1)  # (B, ch_out, H, W)
-        
-        # Step 4: Channel attention path (CAMLayer: max/avg pool + MLP)
-        ca_out = self.ca(x1)  # (B, ch_out, H, W)
-        
-        # Step 5: Combine both paths → psi (following components.py line 337: gc(x1) + ca(x1))
-        combined = gc_out + ca_out  # (B, ch_out, H, W)
-        psi_out = self.psi(combined)  # (B, ch_out, H, W)
-        
-        # Step 6: Add back to encoder feature (residual connection)
-        out = psi_out + e1  # (B, ch_out, H, W)
-        
-        # Convert back to token format (at encoder resolution)
-        out = out.permute(0, 2, 3, 1)  # (B, H, W, C)
-        out = out.reshape(B_enc, L_enc, self.ch_out)  # (B, L_enc, ch_out)
-        
-        return out
+        encoder_map = self.W_e(tokens_to_map(encoder_tokens))
+        decoder_map = self.W_d(tokens_to_map(decoder_tokens))
+        fused = self.relu(encoder_map + decoder_map)
+        return map_to_tokens(self.psi(self.gc(fused) + self.ca(fused)) + encoder_map)
+
+
+class DetailFusion(nn.Module):
+    """Fuse the encoder's H/2 feature into the full-resolution decoder feature.
+
+    Without it nothing finer than H/4 reaches the head, while pen strokes are
+    often thinner than four pixels.
+    """
+
+    def __init__(self, detail_channels, decoder_channels, hidden_channels=32, use_groupnorm=False):
+        super().__init__()
+        norm_type = 'group' if use_groupnorm else 'batch'
+        self.proj = nn.Sequential(
+            nn.Conv2d(detail_channels, hidden_channels, 1, bias=False),
+            get_norm_layer(hidden_channels, norm_type),
+            nn.ReLU(inplace=True),
+        )
+        self.fuse = nn.Sequential(
+            nn.Conv2d(decoder_channels + hidden_channels, decoder_channels, 3, padding=1, bias=False),
+            get_norm_layer(decoder_channels, norm_type),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, detail, x):
+        detail = F.interpolate(self.proj(detail), size=x.shape[2:], mode='bilinear', align_corners=False)
+        return self.fuse(torch.cat([x, detail], dim=1))
 
 
 class EfficientNetSwinUNet(nn.Module):
+    """CNN encoder (EfficientNet or ResNet-50) with a Swin Transformer decoder.
+
+    ``depths_decoder`` and ``num_heads`` are indexed by resolution stage, in the
+    same order as in a Swin encoder: index 0 is H/4, 1 is H/8, 2 is H/16 and 3 is
+    H/32. The decoder has blocks at stages 2, 1 and 0. Stage 3 is the bottleneck,
+    which always has two blocks, so ``depths_decoder[3]`` only affects the
+    stochastic depth schedule.
     """
-    Hybrid CNN-Transformer UNet with EfficientNet or ResNet-50 encoder and Swin Transformer decoder
-    """
+
     def __init__(self, img_size=224, num_classes=6, efficientnet_model='tf_efficientnet_b4_ns',
-                 encoder_type='efficientnet', pretrained=True, embed_dim=96, depths_decoder=[2, 2, 2, 2], 
-                 num_heads=[3, 6, 12, 24], window_size=7, mlp_ratio=4.,
+                 encoder_type='efficientnet', pretrained=True, embed_dim=96, depths_decoder=(2, 2, 2, 2),
+                 num_heads=(3, 6, 12, 24), window_size=7, mlp_ratio=4.,
                  qkv_bias=True, qk_scale=None, drop_rate=0., attn_drop_rate=0.,
                  drop_path_rate=0.1, norm_layer=nn.LayerNorm, use_checkpoint=False,
-                 use_deep_supervision=False, fusion_method='simple', use_bottleneck=False, 
+                 use_deep_supervision=False, fusion_method='simple', use_bottleneck=False,
                  adapter_mode='external', use_multiscale_agg=False, use_groupnorm=False,
-                 use_se_msfe=False, use_msfa_mct_bottleneck=False):
+                 use_se_msfe=False, use_msfa_mct_bottleneck=False, use_detail_branch=False):
         super().__init__()
-        
+
+        if fusion_method not in FUSION_METHODS:
+            raise ValueError(f"Unknown fusion_method '{fusion_method}', expected one of {FUSION_METHODS}")
+        if adapter_mode not in ADAPTER_MODES:
+            raise ValueError(f"Unknown adapter_mode '{adapter_mode}', expected one of {ADAPTER_MODES}")
+        if encoder_type not in ENCODER_TYPES:
+            raise ValueError(f"Unknown encoder_type '{encoder_type}', expected one of {ENCODER_TYPES}")
+        if img_size % 32 != 0:
+            raise ValueError(f"img_size must be divisible by 32, got {img_size}")
+        if not use_bottleneck and (use_multiscale_agg or use_msfa_mct_bottleneck):
+            raise ValueError("Multi-scale aggregation and the MSFA+MCT bottleneck need use_bottleneck=True")
+        if use_se_msfe and encoder_type != 'efficientnet':
+            raise ValueError("SE-MSFE is only available for the EfficientNet encoder")
+
         self.num_classes = num_classes
         self.img_size = img_size
         self.embed_dim = embed_dim
+        self.encoder_type = encoder_type
         self.use_deep_supervision = use_deep_supervision
-        self.fusion_method = fusion_method  # 'simple' or 'fourier' or 'smart'
+        self.fusion_method = fusion_method
         self.use_bottleneck = use_bottleneck
-        self.adapter_mode = adapter_mode  # 'external' or 'streaming'
+        self.adapter_mode = adapter_mode
         self.use_multiscale_agg = use_multiscale_agg
         self.use_groupnorm = use_groupnorm
-        self.encoder_type = encoder_type  # 'efficientnet' or 'resnet50'
         self.use_se_msfe = use_se_msfe
         self.use_msfa_mct_bottleneck = use_msfa_mct_bottleneck
-        
-        # Encoder selection: EfficientNet or ResNet-50
+        self.use_detail_branch = use_detail_branch
+        self.encoder_frozen = False
+        self.num_layers = 4
+
+        depths_decoder = list(depths_decoder)
+        num_heads = list(num_heads)
+        norm_type = 'group' if use_groupnorm else 'batch'
+
+        # Encoder
         if encoder_type == 'resnet50':
-            self.encoder = ResNet50Encoder(model_name='resnet50', pretrained=pretrained)
+            self.encoder = ResNet50Encoder(pretrained=pretrained, with_stem_feature=use_detail_branch)
         else:
             self.encoder = EfficientNetEncoder(
-                model_name=efficientnet_model, 
-                pretrained=pretrained,
-                use_se_msfe=use_se_msfe,
-                use_groupnorm=use_groupnorm
+                model_name=efficientnet_model, pretrained=pretrained, use_se_msfe=use_se_msfe,
+                use_groupnorm=use_groupnorm, with_stem_feature=use_detail_branch,
             )
-        
-        # Target dimensions for decoder
-        # Stage resolutions: 56x56, 28x28, 14x14, 7x7
-        # Channel dimensions calculated from embed_dim: [embed_dim, embed_dim*2, embed_dim*4, embed_dim*8]
-        # Swin Tiny (default): [96, 192, 384, 768]
-        # Swin Base (SimMIM): [128, 256, 512, 1024]
-        self.decoder_dims = [embed_dim, embed_dim * 2, embed_dim * 4, embed_dim * 8]
-        
-        # Feature adapters (external mode) to convert CNN features to transformer format
-        encoder_spatial_sizes = [img_size // 4, img_size // 8, img_size // 16, img_size // 32]
-        if self.adapter_mode == 'external':
+
+        # Swin-T: [96, 192, 384, 768], Swin-B: [128, 256, 512, 1024]
+        self.decoder_dims = [embed_dim * 2 ** i for i in range(4)]
+        resolutions = [img_size // 2 ** (i + 2) for i in range(4)]
+
+        # Adapters: CNN feature maps -> transformer tokens
+        self.feature_adapters = None
+        self.streaming_proj = None
+        if adapter_mode == 'external':
             self.feature_adapters = nn.ModuleList([
-                CNNFeatureAdapter(
-                    in_channels=self.encoder.stage_channels[i],
-                    out_channels=self.decoder_dims[i],
-                    spatial_size=encoder_spatial_sizes[i],
-                    use_groupnorm=use_groupnorm  # Pass GroupNorm flag
-                ) for i in range(4)
+                CNNFeatureAdapter(self.encoder.stage_channels[i], self.decoder_dims[i],
+                                  resolutions[i], use_groupnorm=use_groupnorm)
+                for i in range(4)
             ])
         else:
-            self.feature_adapters = None  # streaming mode handles adaptation inline
-            # Register streaming adapters (Hybrid1-like): 1x1 conv per stage + GELU (like hybrid1)
-            if use_groupnorm:
-                self.streaming_proj = nn.ModuleList([
-                    nn.Sequential(
-                        nn.Conv2d(self.encoder.stage_channels[i], self.decoder_dims[i], kernel_size=1, bias=False),
-                        get_norm_layer(self.decoder_dims[i], 'group'),
-                        nn.GELU()
-                    ) for i in range(4)
-                ])
-            else:
-                self.streaming_proj = nn.ModuleList([
-                    nn.Sequential(
-                        nn.Conv2d(self.encoder.stage_channels[i], self.decoder_dims[i], kernel_size=1, bias=False),
-                        nn.GELU()
-                    ) for i in range(4)
-                ])
-        
-        # Bottleneck processing
-        # Aligned to SwinUnet: dim=768, heads=24, BasicLayer, stochastic drop_path
-        bottleneck_dim = self.decoder_dims[-1]  # 768 (matches SwinUnet encoder stage 4)
-        bottleneck_num_heads = num_heads[-1]  # 24 (matches SwinUnet encoder stage 4)
-        
-        self.norm = norm_layer(self.decoder_dims[-1])
-        if self.use_bottleneck:
-            if self.use_msfa_mct_bottleneck:
-                # MSFA + MCT Hybrid Bottleneck (from MSAGHNet)
-                self.bottleneck_layer = MSFAMCTHybridBottleneck(
-                    img_size=img_size,
-                    dim=bottleneck_dim,
-                    use_groupnorm=use_groupnorm
+            self.streaming_proj = nn.ModuleList([
+                nn.Sequential(
+                    nn.Conv2d(self.encoder.stage_channels[i], self.decoder_dims[i], kernel_size=1, bias=False),
+                    get_norm_layer(self.decoder_dims[i], 'group') if use_groupnorm else nn.Identity(),
+                    nn.GELU(),
                 )
-                print("🚀 Bottleneck: MSFA + MCT Hybrid (from MSAGHNet)")
-            else:
-                # Standard 2 Swin Transformer blocks
-                # Calculate stochastic drop_path using decoder depths for consistency
-                # The bottleneck is part of the decoder path, so use decoder depths
-                # dpr = linspace(0, drop_path_rate, sum(depths_decoder))
-                dpr = [x.item() for x in torch.linspace(0, drop_path_rate, sum(depths_decoder))]
-                # Bottleneck uses the last 2 blocks (since bottleneck depth=2)
-                bottleneck_drop_path = dpr[-2:]
-                
-                # 2 Swin blocks at 7x7 with dim=768, heads=24 (matching SwinUnet)
-                self.bottleneck_layer = BasicLayer(
-                    dim=bottleneck_dim,
-                    input_resolution=(img_size // 32, img_size // 32),
-                    depth=2,
-                    num_heads=bottleneck_num_heads,
-                    window_size=window_size,
-                    mlp_ratio=mlp_ratio,
-                    qkv_bias=qkv_bias,
-                    qk_scale=qk_scale,
-                    drop=drop_rate,
-                    attn_drop=attn_drop_rate,
-                    drop_path=bottleneck_drop_path,  # Stochastic depth matching SwinUnet
-                    norm_layer=norm_layer,
-                    downsample=None,  # No downsampling in bottleneck
-                    use_checkpoint=use_checkpoint
-                )
-            
-            # Multi-Scale Aggregation support
-            if use_multiscale_agg:
-                # Projection layers to combine multi-scale encoder features
-                # Project all 4 scales to bottleneck dim (768, matching SwinUnet)
-                self.multiscale_proj = nn.ModuleList([
-                    nn.Linear(self.decoder_dims[i], bottleneck_dim)
-                    for i in range(4)  # Project all 4 scales to bottleneck dim (768)
-                ])
-                self.multiscale_fusion = nn.Linear(bottleneck_dim * 4, bottleneck_dim)
-                print("🚀 Multi-Scale Aggregation enabled in bottleneck")
-        
-        # Fusion method for decoder
-        if fusion_method == 'fourier':
-            # Fourier fusion for skip connections
-            # After layer 0: x=[384] decoder + C3=[384] encoder → [384]
-            # After layer 1: x=[192] decoder + C2=[192] encoder → [192]
-            # After layer 2: x=[96] decoder + C1=[96] encoder → [96]
-            self.skip_fusions = nn.ModuleList([
-                FourierFeatureFusion(
-                    in_dim1=self.decoder_dims[2],  # Layer 1 input dimension
-                    in_dim2=self.decoder_dims[2],  # C3 encoder dimension
-                    out_dim=self.decoder_dims[2]   # Layer 1 output dimension
-                ),
-                FourierFeatureFusion(
-                    in_dim1=self.decoder_dims[1],  # Layer 2 input dimension
-                    in_dim2=self.decoder_dims[1],  # C2 encoder dimension
-                    out_dim=self.decoder_dims[1]   # Layer 2 output dimension
-                ),
-                FourierFeatureFusion(
-                    in_dim1=self.decoder_dims[0],   # Layer 3 input dimension
-                    in_dim2=self.decoder_dims[0],   # C1 encoder dimension
-                    out_dim=self.decoder_dims[0]    # Layer 3 output dimension
-                )
+                for i in range(4)
             ])
-        elif fusion_method == 'smart':
-            # Attention-based smart skip connections (like hybrid1)
-            self.smart_skips = nn.ModuleList([
-                SmartSkipConnectionTransformer(encoder_dim=self.decoder_dims[2], decoder_dim=self.decoder_dims[2], num_heads=num_heads[2]),
-                SmartSkipConnectionTransformer(encoder_dim=self.decoder_dims[1], decoder_dim=self.decoder_dims[1], num_heads=num_heads[1]),
-                SmartSkipConnectionTransformer(encoder_dim=self.decoder_dims[0], decoder_dim=self.decoder_dims[0], num_heads=num_heads[0]),
-            ])
-            self.skip_fusions = None
-        elif fusion_method == 'simple':
-            # Simple skip connections matching hybrid2's SimpleSkipConnection pattern
-            self.simple_skips = nn.ModuleList([
-                SimpleSkipConnectionTransformer(encoder_dim=self.decoder_dims[2], decoder_dim=self.decoder_dims[2]),
-                SimpleSkipConnectionTransformer(encoder_dim=self.decoder_dims[1], decoder_dim=self.decoder_dims[1]),
-                SimpleSkipConnectionTransformer(encoder_dim=self.decoder_dims[0], decoder_dim=self.decoder_dims[0]),
-            ])
-            self.skip_fusions = None
-            self.smart_skips = None
-            self.gcff_skips = None
-        elif fusion_method == 'gcff':
-            # GCFF (Global Context Feature Fusion) skip connections from MSAGHNet
-            # ch_out matches decoder_dim for each stage
-            self.gcff_skips = nn.ModuleList([
-                GCFFSkipConnectionTransformer(encoder_dim=self.decoder_dims[2], decoder_dim=self.decoder_dims[2], ch_out=self.decoder_dims[2], use_groupnorm=use_groupnorm),
-                GCFFSkipConnectionTransformer(encoder_dim=self.decoder_dims[1], decoder_dim=self.decoder_dims[1], ch_out=self.decoder_dims[1], use_groupnorm=use_groupnorm),
-                GCFFSkipConnectionTransformer(encoder_dim=self.decoder_dims[0], decoder_dim=self.decoder_dims[0], ch_out=self.decoder_dims[0], use_groupnorm=use_groupnorm),
-            ])
-            self.skip_fusions = None
-            self.smart_skips = None
-            self.simple_skips = None
-        else:
-            # Default: no special fusion (fallback to original simple concat)
-            self.skip_fusions = None
-            self.smart_skips = None
-            self.simple_skips = None
-            self.gcff_skips = None
-        
-        # Swin Transformer Decoder
-        self.num_layers = 4
-        self.layers_up = nn.ModuleList()
-        self.concat_back_dim = nn.ModuleList()
-        
-        for i_layer in range(self.num_layers):
-            concat_linear = nn.Linear(
-                2 * self.decoder_dims[self.num_layers - 1 - i_layer],
-                self.decoder_dims[self.num_layers - 1 - i_layer]
-            ) if i_layer > 0 else nn.Identity()
-            
-            if i_layer == 0:
-                layer_up = PatchExpand(
-                    input_resolution=(img_size // (2 ** (self.num_layers + 1 - i_layer)),
-                                     img_size // (2 ** (self.num_layers + 1 - i_layer))),
-                    dim=self.decoder_dims[self.num_layers - 1 - i_layer],
-                    dim_scale=2,
-                    norm_layer=norm_layer
-                )
-            else:
-                layer_up = BasicLayer_up(
-                    dim=self.decoder_dims[self.num_layers - 1 - i_layer],
-                    input_resolution=(img_size // (2 ** (self.num_layers + 1 - i_layer)),
-                                     img_size // (2 ** (self.num_layers + 1 - i_layer))),
-                    depth=depths_decoder[self.num_layers - 1 - i_layer],
-                    num_heads=num_heads[self.num_layers - 1 - i_layer],
-                    window_size=window_size,
-                    mlp_ratio=mlp_ratio,
-                    qkv_bias=qkv_bias,
-                    qk_scale=qk_scale,
-                    drop=drop_rate,
-                    attn_drop=attn_drop_rate,
-                    drop_path=0.,
-                    norm_layer=norm_layer,
-                    upsample=PatchExpand if (i_layer < self.num_layers - 1) else None,
-                    use_checkpoint=use_checkpoint
-                )
-            
-            self.layers_up.append(layer_up)
-            self.concat_back_dim.append(concat_linear)
-        
-        self.norm_up = norm_layer(self.embed_dim)
-        
-        # Final upsampling and segmentation head
-        self.up = FinalPatchExpand_X4(
-            input_resolution=(img_size // 4, img_size // 4),
-            dim_scale=4,
-            dim=embed_dim
+
+        # One stochastic depth schedule for all stages, increasing with depth as in Swin
+        dpr = [x.item() for x in torch.linspace(0, drop_path_rate, sum(depths_decoder))]
+        swin_kwargs = dict(
+            window_size=window_size, mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, qk_scale=qk_scale,
+            drop=drop_rate, attn_drop=attn_drop_rate, norm_layer=norm_layer, use_checkpoint=use_checkpoint,
         )
-        
-        # Projection layer to reduce channels from embed_dim to 64 (matching Hybrid2's decoder4)
-        # This matches Hybrid2 baseline: decoder4 reduces channels to 64 before seg_head
-        if use_groupnorm:
-            self.final_proj = nn.Sequential(
-                nn.Conv2d(in_channels=embed_dim, out_channels=64, kernel_size=3, padding=1, bias=False),
-                get_norm_layer(64, 'group'),
-                nn.ReLU(inplace=True)
-            )
-        else:
-            self.final_proj = nn.Sequential(
-                nn.Conv2d(in_channels=embed_dim, out_channels=64, kernel_size=3, padding=1, bias=False),
-                nn.BatchNorm2d(64),
-                nn.ReLU(inplace=True)
-            )
-        
-        # Segmentation head - Baseline style (exactly matching hybrid2 baseline)
-        if use_groupnorm:
-            # Baseline segmentation head with GroupNorm (matching Hybrid2 baseline)
-            self.output = nn.Sequential(
-                nn.Conv2d(64, 64, 3, padding=1, bias=False),  # 64 -> 64 (matching Hybrid2)
-                get_norm_layer(64, 'group'),
-                nn.ReLU(inplace=True),
-                nn.Dropout2d(0.1),
-                nn.Conv2d(64, num_classes, 1)  # bias=True by default (matching Hybrid2)
-            )
-        else:
-            # Original segmentation head (fallback for non-groupnorm mode)
-            self.output = nn.Sequential(
-                nn.Conv2d(64, 64, 3, padding=1, bias=False),
-                nn.BatchNorm2d(64),
-                nn.ReLU(inplace=True),
-                nn.Dropout2d(0.1),
-                nn.Conv2d(64, num_classes, 1)
-            )
-        
-        # Deep Supervision: Auxiliary heads for intermediate outputs
-        # Using MSAGHNet-style multi-resolution deep supervision (simple OutConv, no upsampling)
+
+        # Bottleneck at H/32
+        bottleneck_dim = self.decoder_dims[-1]
+        self.multiscale_agg = MultiScaleTokenAggregation(self.decoder_dims) if use_multiscale_agg else None
+        self.bottleneck_layer = None
+        if use_msfa_mct_bottleneck:
+            self.bottleneck_layer = MSFAMCTHybridBottleneck(img_size=img_size, dim=bottleneck_dim)
+        elif use_bottleneck:
+            self.bottleneck_layer = BasicLayer(
+                dim=bottleneck_dim, input_resolution=(resolutions[3], resolutions[3]), depth=2,
+                num_heads=num_heads[3], drop_path=(dpr * 2)[-2:], **swin_kwargs)
+        self.norm = norm_layer(bottleneck_dim)
+
+        # Decoder: layers_up[0] only upsamples, layers_up[1..3] work at H/16, H/8, H/4
+        self.layers_up = nn.ModuleList([
+            PatchExpand((resolutions[3], resolutions[3]), dim=bottleneck_dim, dim_scale=2, norm_layer=norm_layer)
+        ])
+        self.skip_connections = nn.ModuleList()
+        for stage in (2, 1, 0):
+            dim = self.decoder_dims[stage]
+            first_block = sum(depths_decoder[:stage])
+            self.skip_connections.append(self._create_skip_connection(dim, num_heads[stage]))
+            self.layers_up.append(BasicLayer_up(
+                dim=dim, input_resolution=(resolutions[stage], resolutions[stage]), depth=depths_decoder[stage],
+                num_heads=num_heads[stage], drop_path=dpr[first_block:first_block + depths_decoder[stage]],
+                upsample=PatchExpand if stage > 0 else None, **swin_kwargs))
+        self.norm_up = norm_layer(embed_dim)
+
+        # Head
+        self.up = FinalPatchExpand_X4(
+            input_resolution=(resolutions[0], resolutions[0]), dim_scale=4, dim=embed_dim)
+        self.final_proj = nn.Sequential(
+            nn.Conv2d(embed_dim, 64, kernel_size=3, padding=1, bias=False),
+            get_norm_layer(64, norm_type),
+            nn.ReLU(inplace=True),
+        )
+        self.detail_fusion = None
+        if use_detail_branch:
+            self.detail_fusion = DetailFusion(self.encoder.stem_channels, 64, use_groupnorm=use_groupnorm)
+        self.output = nn.Sequential(
+            nn.Conv2d(64, 64, 3, padding=1, bias=False),
+            get_norm_layer(64, norm_type),
+            nn.ReLU(inplace=True),
+            nn.Dropout2d(0.1),
+            nn.Conv2d(64, num_classes, 1),
+        )
+
+        # Deep supervision: one classifier per decoder stage, at H/16, H/8 and H/4
+        self.aux_norms = None
+        self.aux_heads = None
         if use_deep_supervision:
-            # Stages 1, 2, 3 have dimensions: [384, 192, 96]
-            aux_dims = [int(embed_dim * 2 ** (3-i)) for i in range(1, 4)]  # [384, 192, 96]
-            # Use simple OutConv heads (matching MSAGHNet style: single Conv2d, no BN/ReLU)
-            # This keeps outputs at native resolutions without upsampling
-            self.aux_heads = nn.ModuleList([
-                nn.Conv2d(dim, num_classes, 3, padding=1) for dim in aux_dims
-            ])
-            print("🚀 Deep Supervision enabled: 3 auxiliary outputs (MSAGHNet-style multi-resolution)")
-            print(f"   Aux dims: {aux_dims}")
-            print("   Style: Simple OutConv (single Conv2d), outputs at native resolutions (H/16, H/8, H/4)")
-        
-        self.apply(self._init_weights)
-    
-    def _init_weights(self, m):
+            aux_dims = [self.decoder_dims[stage] for stage in (2, 1, 0)]
+            self.aux_norms = nn.ModuleList([norm_layer(dim) for dim in aux_dims])
+            self.aux_heads = nn.ModuleList([nn.Conv2d(dim, num_classes, 3, padding=1) for dim in aux_dims])
+
+        self._initialize_weights()
+
+    def _create_skip_connection(self, dim, num_heads):
+        if self.fusion_method == 'fourier':
+            return FourierFeatureFusion(in_dim1=dim, in_dim2=dim, out_dim=dim)
+        if self.fusion_method == 'smart':
+            return SmartSkipConnectionTransformer(encoder_dim=dim, decoder_dim=dim, num_heads=num_heads)
+        if self.fusion_method == 'gcff':
+            return GCFFSkipConnectionTransformer(encoder_dim=dim, decoder_dim=dim, use_groupnorm=self.use_groupnorm)
+        return SimpleSkipConnectionTransformer(encoder_dim=dim, decoder_dim=dim)
+
+    # ------------------------------------------------------------------
+    # Initialisation
+    # ------------------------------------------------------------------
+    def _initialize_weights(self):
+        """Initialise everything except the pretrained encoder.
+
+        ``self.apply`` must not be used here: it would also reset the ImageNet
+        weights of ``self.encoder``.
+        """
+        for name, child in self.named_children():
+            if name != 'encoder':
+                child.apply(self._init_weights)
+        for module in self.encoder.new_modules():
+            module.apply(self._init_weights)
+
+        for module in self.modules():
+            if isinstance(module, ContextBlock):
+                module.reset_parameters()
+
+        # Start the classifiers close to a uniform prediction.
+        classifiers = [self.output[-1]] + (list(self.aux_heads) if self.aux_heads is not None else [])
+        for classifier in classifiers:
+            nn.init.normal_(classifier.weight, std=0.01)
+            nn.init.zeros_(classifier.bias)
+
+    @staticmethod
+    def _init_weights(m):
         if isinstance(m, nn.Linear):
             trunc_normal_(m.weight, std=.02)
-            if isinstance(m, nn.Linear) and m.bias is not None:
-                nn.init.constant_(m.bias, 0)
+            if m.bias is not None:
+                nn.init.zeros_(m.bias)
         elif isinstance(m, nn.LayerNorm):
-            nn.init.constant_(m.bias, 0)
-            nn.init.constant_(m.weight, 1.0)
+            nn.init.zeros_(m.bias)
+            nn.init.ones_(m.weight)
         elif isinstance(m, nn.Conv2d):
             nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
             if m.bias is not None:
-                nn.init.constant_(m.bias, 0)
-    
+                nn.init.zeros_(m.bias)
+
+    # ------------------------------------------------------------------
+    # Freezing
+    # ------------------------------------------------------------------
+    def _new_encoder_parameter_ids(self):
+        return {id(p) for module in self.encoder.new_modules() for p in module.parameters()}
+
+    def pretrained_encoder_parameters(self):
+        """Encoder parameters that come from ImageNet pretraining."""
+        new = self._new_encoder_parameter_ids()
+        return [p for p in self.encoder.parameters() if id(p) not in new]
+
     def freeze_encoder(self):
-        """Freeze encoder parameters for training decoder first"""
-        for param in self.encoder.parameters():
+        """Freeze the pretrained encoder; adapters and SE-MSFE keep learning.
+
+        Those parts are randomly initialised, so freezing them would leave the
+        decoder to learn from a fixed random projection.
+        """
+        for param in self.pretrained_encoder_parameters():
             param.requires_grad = False
-        
-        # Handle both adapter types
-        if self.adapter_mode == 'external':
-            if hasattr(self, 'feature_adapters') and self.feature_adapters is not None:
-                for param in self.feature_adapters.parameters():
-                    param.requires_grad = False
-        elif self.adapter_mode == 'streaming':
-            if hasattr(self, 'streaming_proj') and self.streaming_proj is not None:
-                for param in self.streaming_proj.parameters():
-                    param.requires_grad = False
-        
-        print("Encoder frozen")
-    
+        self.encoder_frozen = True
+        self.train(self.training)
+        print("Encoder frozen (pretrained backbone only)")
+
     def unfreeze_encoder(self):
-        """Unfreeze encoder for fine-tuning"""
+        """Unfreeze the encoder for fine-tuning."""
         for param in self.encoder.parameters():
             param.requires_grad = True
-        
-        # Handle both adapter types
-        if self.adapter_mode == 'external':
-            if hasattr(self, 'feature_adapters') and self.feature_adapters is not None:
-                for param in self.feature_adapters.parameters():
-                    param.requires_grad = True
-        elif self.adapter_mode == 'streaming':
-            if hasattr(self, 'streaming_proj') and self.streaming_proj is not None:
-                for param in self.streaming_proj.parameters():
-                    param.requires_grad = True
-        
+        self.encoder_frozen = False
+        self.train(self.training)
         print("Encoder unfrozen")
-    
+
     def unfreeze_layer_by_layer(self, layer_idx):
-        """Unfreeze encoder layer by layer for progressive training"""
-        # EfficientNet has blocks, unfreeze from top to bottom
-        blocks = list(self.encoder.backbone._blocks)
-        total_blocks = len(blocks)
-        blocks_per_layer = total_blocks // 4
-        
-        start_idx = max(0, total_blocks - (layer_idx + 1) * blocks_per_layer)
-        end_idx = total_blocks - layer_idx * blocks_per_layer
-        
-        for idx in range(start_idx, end_idx):
-            for param in blocks[idx].parameters():
-                param.requires_grad = True
-        
-        print(f"Unfroze encoder blocks {start_idx} to {end_idx-1}")
-    
-    def forward(self, x):
-        # Handle single channel input
-        if x.size()[1] == 1:
-            x = x.repeat(1, 3, 1, 1)
-        
-        # Extract features from EfficientNet encoder
-        encoder_features = self.encoder(x)  # List of 4 feature maps
-        
-        # Adapt features to transformer tokens
-        adapted_features = []
+        """Unfreeze one encoder stage; index 0 is the deepest stage."""
+        groups = self.encoder.unfreeze_groups()
+        if not 0 <= layer_idx < len(groups):
+            raise IndexError(f"layer_idx must be in [0, {len(groups) - 1}], got {layer_idx}")
+        for param in groups[layer_idx].parameters():
+            param.requires_grad = True
+        self.encoder_frozen = not all(p.requires_grad for p in self.encoder.parameters())
+        self.train(self.training)
+        print(f"Unfroze encoder stage {layer_idx} (counted from the deepest)")
+
+    def train(self, mode=True):
+        super().train(mode)
+        if mode and self.encoder_frozen:
+            # Frozen BatchNorm layers must not update their running statistics.
+            for module in self.encoder.modules():
+                own_params = list(module.parameters(recurse=False))
+                if own_params and not any(p.requires_grad for p in own_params):
+                    module.eval()
+        return self
+
+    # ------------------------------------------------------------------
+    # Forward pass
+    # ------------------------------------------------------------------
+    def encode(self, x):
+        """Return (H/2 feature or None, list of four CNN features)."""
+        features = list(self.encoder(x))
+        stem = features.pop(0) if self.use_detail_branch else None
+        return stem, features
+
+    def adapt(self, features):
+        """CNN feature maps -> tokens with the decoder dimensions."""
         if self.adapter_mode == 'external':
-            for i, feat in enumerate(encoder_features):
-                adapted = self.feature_adapters[i](feat)
-                adapted_features.append(adapted)
-        else:
-            # Streaming-style adaptation (Hybrid1-like): Conv1x1 + GELU, then tokenization
-            for i, feat in enumerate(encoder_features):
-                y = self.streaming_proj[i](feat)  # (B, target_dim, H, W) - Conv1x1 + GELU
-                y = y.flatten(2).transpose(1, 2)  # (B, H*W, target_dim) - Tokenization
-                adapted_features.append(y)
-        
-        # Bottleneck with optional multi-scale aggregation
-        x = self.norm(adapted_features[-1])
-        if self.use_bottleneck:
-            if self.use_multiscale_agg:
-                # Multi-scale aggregation matching SwinUnet pattern
-                import torch.nn.functional as F
-                
-                B, L, C = x.shape  # C is bottleneck_dim (768)
-                h = w = int(L ** 0.5)
-                
-                # Project and resize all features to bottleneck size
-                projected = []
-                for i, feat in enumerate(adapted_features):
-                    # feat: [B, L_i, C_i]
-                    B_f, L_f, C_f = feat.shape
-                    h_f = w_f = int(L_f ** 0.5)
-                    
-                    # Project to bottleneck dim (768)
-                    proj_feat = self.multiscale_proj[i](feat)  # [B, L_i, bottleneck_dim]
-                    
-                    # Reshape and resize to bottleneck spatial size
-                    proj_feat = proj_feat.view(B_f, h_f, w_f, C)  # C is bottleneck_dim (768)
-                    proj_feat = proj_feat.permute(0, 3, 1, 2)  # [B, C, H, W]
-                    proj_feat = F.interpolate(proj_feat, size=(h, w), mode='bilinear', align_corners=False)
-                    proj_feat = proj_feat.permute(0, 2, 3, 1)  # [B, H, W, C] - interpolate output is already contiguous
-                    proj_feat = proj_feat.reshape(B, -1, C)  # [B, L, bottleneck_dim] - reshape handles non-contiguous
-                    
-                    projected.append(proj_feat)
-                
-                # Concatenate along feature dimension
-                aggregated = torch.cat(projected, dim=-1)  # [B, L, bottleneck_dim*4]
-                fused = self.multiscale_fusion(aggregated)  # [B, L, bottleneck_dim]
-                
-                # Add to original features (residual connection)
-                x = x + fused
-            
-            x = self.bottleneck_layer(x)  # [B, L, 768] - aligned to SwinUnet, no projection needed
-        
-        # Decoder with skip connections
-        aux_features = [] if self.use_deep_supervision else None
-        for inx, layer_up in enumerate(self.layers_up):
-            if inx == 0:
-                x = layer_up(x)
-            else:
-                # Skip connection: fuse decoder with encoder features
-                skip_features = adapted_features[3 - inx]
-                
-                if self.fusion_method == 'fourier':
-                    # Use Fourier feature fusion
-                    x = self.skip_fusions[inx - 1](x, skip_features)
-                elif self.fusion_method == 'smart' and self.smart_skips is not None:
-                    x = self.smart_skips[inx - 1](skip_features, x)
-                elif self.fusion_method == 'simple' and self.simple_skips is not None:
-                    # Use simple skip connection matching hybrid2 pattern
-                    x = self.simple_skips[inx - 1](skip_features, x)
-                elif self.fusion_method == 'gcff' and self.gcff_skips is not None:
-                    # Use GCFF (Global Context Feature Fusion) from MSAGHNet
-                    # GCFF fuses encoder (Ei) and decoder (Di-1) features
-                    # Output is at encoder resolution, need to upsample to decoder resolution
-                    gcff_out = self.gcff_skips[inx - 1](skip_features, x)
-                    
-                    # GCFF outputs at encoder resolution, but decoder needs its own resolution
-                    # Upsample GCFF output to match decoder resolution
-                    B, L_enc, ch_out = gcff_out.shape
-                    _, L_dec, dec_dim = x.shape
-                    
-                    if L_enc != L_dec:
-                        # Reshape to spatial and upsample
-                        h_enc = w_enc = int(L_enc ** 0.5)
-                        h_dec = w_dec = int(L_dec ** 0.5)
-                        gcff_spatial = gcff_out.view(B, h_enc, w_enc, ch_out).permute(0, 3, 1, 2)
-                        gcff_spatial = F.interpolate(
-                            gcff_spatial, size=(h_dec, w_dec), mode='bilinear', align_corners=False
-                        )
-                        gcff_out = gcff_spatial.permute(0, 2, 3, 1).reshape(B, L_dec, ch_out)
-                    
-                    # Project to decoder dimension if needed (ch_out should equal dec_dim, but handle mismatch)
-                    if ch_out != dec_dim:
-                        # Create a simple linear projection layer on-the-fly
-                        proj_weight = torch.eye(min(dec_dim, ch_out), device=gcff_out.device, dtype=gcff_out.dtype)
-                        if dec_dim > ch_out:
-                            # Pad with zeros
-                            padding = torch.zeros(dec_dim - ch_out, ch_out, device=gcff_out.device, dtype=gcff_out.dtype)
-                            proj_weight = torch.cat([proj_weight, padding], dim=0)
-                        elif ch_out > dec_dim:
-                            # Truncate
-                            proj_weight = proj_weight[:dec_dim, :]
-                        gcff_out = F.linear(gcff_out, weight=proj_weight)
-                    
-                    x = gcff_out
-                else:
-                    # Fallback: Simple concatenation fusion (original)
-                    x = torch.cat([x, skip_features], -1)
-                    x = self.concat_back_dim[inx](x)
-                
-                # Collect intermediate features BEFORE upsampling for deep supervision
-                if self.use_deep_supervision and inx > 0:
-                    aux_features.append(x)
-                
-                x = layer_up(x)
-        
-        x = self.norm_up(x)
-        
-        # Final upsampling to original resolution
-        H, W = self.img_size // 4, self.img_size // 4
-        B, L, C = x.shape
-        assert L == H * W, "input features has wrong size"
-        
-        x = self.up(x)
-        x = x.view(B, 4 * H, 4 * W, -1)
-        x = x.permute(0, 3, 1, 2)  # B, C, H, W
-        
-        # Project from embed_dim to 64 channels (matching Hybrid2's decoder4)
-        x = self.final_proj(x)
-        
-        # Segmentation head (matching Hybrid2 baseline)
-        x = self.output(x)
-        
-        # Process auxiliary outputs for deep supervision
+            return [adapter(feature) for adapter, feature in zip(self.feature_adapters, features)]
+        return [map_to_tokens(proj(feature)) for proj, feature in zip(self.streaming_proj, features)]
+
+    def bottleneck(self, tokens):
+        x = tokens[-1] if self.multiscale_agg is None else self.multiscale_agg(tokens)
+        if self.bottleneck_layer is not None:
+            x = self.bottleneck_layer(x)
+        return self.norm(x)
+
+    def decode(self, x, tokens):
+        """Return the H/4 decoder tokens and the features for deep supervision."""
+        aux_features = []
+        x = self.layers_up[0](x)
+        for i, skip_connection in enumerate(self.skip_connections):
+            layer = self.layers_up[i + 1]
+            x = skip_connection(tokens[2 - i], x)
+            x = layer.forward_blocks(x)
+            aux_features.append(x)
+            if layer.upsample is not None:
+                x = layer.upsample(x)
+        return self.norm_up(x), aux_features
+
+    def head(self, x, stem=None):
+        x = self.final_proj(tokens_to_map(self.up(x)))
+        if self.detail_fusion is not None:
+            x = self.detail_fusion(stem, x)
+        return self.output(x)
+
+    def forward(self, x):
+        if x.size(1) == 1:
+            x = x.repeat(1, 3, 1, 1)
+
+        stem, features = self.encode(x)
+        tokens = self.adapt(features)
+        x, aux_features = self.decode(self.bottleneck(tokens), tokens)
+        logits = self.head(x, stem)
+
         if self.use_deep_supervision:
-            aux_outputs = self.process_aux_outputs(aux_features)
-            return x, aux_outputs
-        
-        return x
-    
+            return logits, self.process_aux_outputs(aux_features)
+        return logits
+
     def process_aux_outputs(self, aux_features):
-        """
-        Process auxiliary features for deep supervision.
-        MSAGHNet-style: Simple OutConv heads, outputs at native resolutions (NO upsampling).
-        
-        Args:
-            aux_features: List of 3 intermediate features [stage1, stage2, stage3]
-            Stage 1: H/16 resolution (after layer 0) - tokens at H/16 x W/16
-            Stage 2: H/8 resolution (after layer 1) - tokens at H/8 x W/8
-            Stage 3: H/4 resolution (after layer 2) - tokens at H/4 x W/4
-        
-        Returns:
-            List of 3 auxiliary outputs at native resolutions:
-            - aux1: [B, num_classes, H/16, W/16]
-            - aux2: [B, num_classes, H/8, W/8]
-            - aux3: [B, num_classes, H/4, W/4]
-        """
-        aux_outputs = []
-        
-        for i, aux_feat in enumerate(aux_features):
-            # aux_feat: [B, L, C] - token format
-            B, L, C = aux_feat.shape
-            
-            # Reshape tokens to spatial format
-            h = w = int(L ** 0.5)
-            aux_feat_spatial = aux_feat.view(B, h, w, C)
-            aux_feat_spatial = aux_feat_spatial.permute(0, 3, 1, 2)  # [B, C, h, w]
-            
-            # Apply simple OutConv head (MSAGHNet style: single Conv2d)
-            # Output remains at native resolution (NO upsampling)
-            aux_out = self.aux_heads[i](aux_feat_spatial)  # [B, num_classes, h, w]
-            aux_outputs.append(aux_out)
-        
-        return aux_outputs
+        """Auxiliary logits at H/16, H/8 and H/4; the loss downsamples the labels."""
+        return [
+            head(tokens_to_map(norm(feature)))
+            for head, norm, feature in zip(self.aux_heads, self.aux_norms, aux_features)
+        ]
 
 
-# Example usage and training utilities
+MODEL_OPTIONS = (
+    'img_size', 'num_classes', 'efficientnet_model', 'encoder_type', 'pretrained', 'embed_dim',
+    'depths_decoder', 'num_heads', 'window_size', 'drop_rate', 'drop_path_rate', 'use_checkpoint',
+    'use_deep_supervision', 'fusion_method', 'use_bottleneck', 'adapter_mode', 'use_multiscale_agg',
+    'use_groupnorm', 'use_se_msfe', 'use_msfa_mct_bottleneck', 'use_detail_branch',
+)
+
+
 def create_model(config):
-    """
-    Create model based on config
-    
-    Example config structure:
-    config = {
-        'img_size': 224,
-        'num_classes': 6,
-        'efficientnet_model': 'tf_efficientnet_b4_ns',  # EfficientNet-B4 (same as Hybrid1)
-        'pretrained': True,
-        'embed_dim': 96,
-        'depths_decoder': [2, 2, 2, 2],
-        'num_heads': [3, 6, 12, 24],
-        'window_size': 7,
-        'batch_size': 8,
-        'phase_epochs': 20,  # Epochs per phase
-        'phase0_lr': 1e-3,  # Learning rate for phase 0
-        'phase1_lr': 5e-4,  # Learning rate for phase 1
-        'phase2_lr': 1e-4,  # Learning rate for phase 2
-        'weight_decay': 0.01,
-        'checkpoint_dir': './checkpoints',
-        'save_freq': 5  # Save checkpoint every N epochs
-    }
-    """
-    model = EfficientNetSwinUNet(
-        img_size=config.get('img_size', 224),
-        num_classes=config.get('num_classes', 6),
-        efficientnet_model=config.get('efficientnet_model', 'tf_efficientnet_b4_ns'),
-        encoder_type=config.get('encoder_type', 'efficientnet'),
-        pretrained=config.get('pretrained', True),
-        embed_dim=config.get('embed_dim', 96),
-        depths_decoder=config.get('depths_decoder', [2, 2, 2, 2]),
-        num_heads=config.get('num_heads', [3, 6, 12, 24]),
-        window_size=config.get('window_size', 7),
-        drop_rate=config.get('drop_rate', 0.0),
-        drop_path_rate=config.get('drop_path_rate', 0.1),
-        use_deep_supervision=config.get('use_deep_supervision', False),
-        fusion_method=config.get('fusion_method', 'simple'),
-        use_bottleneck=config.get('use_bottleneck', False),
-        adapter_mode=config.get('adapter_mode', 'external'),
-        use_multiscale_agg=config.get('use_multiscale_agg', False),
-        use_groupnorm=config.get('use_groupnorm', False),
-        use_se_msfe=config.get('use_se_msfe', False),
-        use_msfa_mct_bottleneck=config.get('use_msfa_mct_bottleneck', False),
-    )
-    return model
+    """Create the model from a dict with any of ``MODEL_OPTIONS``; the rest keep their defaults."""
+    return EfficientNetSwinUNet(**{key: config[key] for key in MODEL_OPTIONS if key in config})
 
 
-# Progressive training strategy
 class ProgressiveTrainer:
-    """
-    Training strategy following supervisor's suggestions:
-    1. Freeze encoder, train decoder first
-    2. Unfreeze layer by layer
-    3. Fine-tune entire model
-    """
+    """Freezing schedule: decoder first, then stage by stage, then everything."""
+
     def __init__(self, model, optimizer_config):
         self.model = model
         self.optimizer_config = optimizer_config
         self.phase = 0
-    
+
     def get_optimizer(self):
-        """Get optimizer for current training phase"""
-        if self.phase == 0:  # Decoder only
-            params = [p for p in self.model.parameters() if p.requires_grad]
-        else:
-            params = self.model.parameters()
-        
+        """Optimizer over the parameters that are trainable in the current phase."""
         return torch.optim.AdamW(
-            params,
+            [p for p in self.model.parameters() if p.requires_grad],
             lr=self.optimizer_config['lr'],
-            weight_decay=self.optimizer_config['weight_decay']
+            weight_decay=self.optimizer_config['weight_decay'],
         )
-    
+
     def start_phase_0(self):
-        """Phase 0: Train decoder with frozen encoder"""
         print("=== Phase 0: Training decoder with frozen encoder ===")
         self.model.freeze_encoder()
         self.phase = 0
-    
+
     def start_phase_1(self, layer_idx=0):
-        """Phase 1: Progressive unfreezing"""
         print(f"=== Phase 1: Progressive unfreezing - Layer {layer_idx} ===")
         self.model.unfreeze_layer_by_layer(layer_idx)
         self.phase = 1
-    
+
     def start_phase_2(self):
-        """Phase 2: Fine-tune entire model"""
         print("=== Phase 2: Fine-tuning entire model ===")
         self.model.unfreeze_encoder()
         self.phase = 2
-
-
-if __name__ == '__main__':
-    # Example usage code - commented out as it requires external dependencies
-    # Uncomment and modify if you want to test the model directly
-    """
-    # Configuration
-    config = {
-        'img_size': 224,
-        'num_classes': 6,
-        'efficientnet_model': 'tf_efficientnet_b4_ns',
-        'pretrained': True,
-        'embed_dim': 96,
-        'depths_decoder': [2, 2, 2, 2],
-        'num_heads': [3, 6, 12, 24],
-        'window_size': 7,
-        'batch_size': 8,
-        'phase_epochs': 20,
-        'phase0_lr': 1e-3,
-        'phase1_lr': 5e-4,
-        'phase2_lr': 1e-4,
-        'weight_decay': 0.01,
-        'checkpoint_dir': './checkpoints',
-        'save_freq': 5
-    }
-    
-    # Create model
-    model = create_model(config)
-    print("Model created successfully!")
-    """
-    pass

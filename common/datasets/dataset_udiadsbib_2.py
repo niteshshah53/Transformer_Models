@@ -15,6 +15,11 @@ from PIL import ImageFilter
 import math
 import numpy as np
 
+# Models whose encoder was pretrained on ImageNet-normalised images. The test
+# scripts of these models must apply the same normalisation.
+IMAGENET_NORMALIZED_MODELS = ('network', 'hybrid2', 'swinunet', 'simmim')
+
+
 def default_transform(image, mask_class, img_size=(448, 448)):
     # Resize
     image = image.resize(img_size, Image.BILINEAR)
@@ -141,6 +146,31 @@ def identity_transform(img, mask):
     return img, mask
 
 
+def warp_with_reflection(image, mask_class, angle, translate=(0.0, 0.0), scale=1.0):
+    """Rotate, shift and scale an image and its mask without empty borders.
+
+    Both are extended by reflection before the transform and cropped after it.
+    Filling the corners with black instead would create strong artificial edges
+    that are labelled as background.
+
+    Args:
+        angle: rotation in degrees
+        translate: shift as a fraction of the image size (horizontal, vertical)
+    """
+    width, height = image.size
+    pad_x, pad_y = width // 2, height // 2
+    image = Image.fromarray(np.pad(np.asarray(image), ((pad_y, pad_y), (pad_x, pad_x), (0, 0)), mode='reflect'))
+    mask = Image.fromarray(np.pad(mask_class.astype(np.uint8), ((pad_y, pad_y), (pad_x, pad_x)), mode='reflect'))
+
+    shift = [round(translate[0] * width), round(translate[1] * height)]
+    warp = partial(TF.affine, angle=angle, translate=shift, scale=scale, shear=[0.0, 0.0])
+    image = warp(image, interpolation=TF.InterpolationMode.BILINEAR)
+    mask = warp(mask, interpolation=TF.InterpolationMode.NEAREST)
+
+    box = (pad_x, pad_y, pad_x + width, pad_y + height)
+    return image.crop(box), np.array(mask.crop(box))
+
+
 def class_aware_training_transform(image, mask_class, patch_size, num_classes=6, use_aggressive_aug=False):
     """
     Class-aware training transform that applies stronger augmentation for rare classes.
@@ -224,10 +254,7 @@ def class_aware_training_transform(image, mask_class, patch_size, num_classes=6,
     
     # Apply random rotation
     if random.random() < rotation_prob and rotation_range[1] > 0:
-        angle = random.uniform(*rotation_range)
-        image = image.rotate(angle, resample=Image.BILINEAR)
-        mask_class = Image.fromarray(mask_class.astype(np.uint8)).rotate(angle, resample=Image.NEAREST)
-        mask_class = np.array(mask_class)
+        image, mask_class = warp_with_reflection(image, mask_class, random.uniform(*rotation_range))
     
     # Apply random flips
     if random.random() < flip_prob:
@@ -248,14 +275,7 @@ def class_aware_training_transform(image, mask_class, patch_size, num_classes=6,
         angle = random.uniform(*affine_rotation_range)
         translate = (random.uniform(*translate_range), random.uniform(*translate_range))
         scale = random.uniform(*scale_range)
-        # For images: use fill=None to replicate edge pixels (avoids black borders that create spurious edges)
-        # Black pixels (fill=0) create artificial high-contrast edges that the model may learn spuriously
-        image = TF.affine(image, angle=angle, translate=translate, scale=scale, shear=0, fill=None)
-        # For masks: use fill=0 (Background class) - synthetic pixels at borders are treated as Background
-        # This is acceptable since Background is the dominant class and these pixels are at borders
-        mask_pil = Image.fromarray(mask_class.astype(np.uint8))
-        mask_pil = TF.affine(mask_pil, angle=angle, translate=translate, scale=scale, shear=0, fill=0)
-        mask_class = np.array(mask_pil)
+        image, mask_class = warp_with_reflection(image, mask_class, angle, translate, scale)
     
     mask_class = mask_class.copy()
     return image, mask_class
@@ -535,12 +555,7 @@ class UDiadsBibDataset(Dataset):
                 image_patch, mask_class = self.transform(image_patch, mask_class)
                 image_tensor = TF.to_tensor(image_patch)
                 
-                # Apply ImageNet normalization for models with ImageNet-pretrained encoders
-                # Network model uses EfficientNet-B4 encoder (pretrained on ImageNet)
-                # SwinUnet and SimMIM use Swin Transformer encoder (pretrained on ImageNet)
-                # Note: 'network' is the new name for the model previously called 'hybrid1'
-                # Hybrid2 uses Swin encoder, so it doesn't need ImageNet normalization
-                if self.model_type and self.model_type.lower() in ['network', 'swinunet', 'simmim']:
+                if self.model_type and self.model_type.lower() in IMAGENET_NORMALIZED_MODELS:
                     image_tensor = TF.normalize(
                         image_tensor,
                         mean=[0.485, 0.456, 0.406],  # ImageNet mean
@@ -568,12 +583,7 @@ class UDiadsBibDataset(Dataset):
                 image, mask_class = self.transform(image, mask_class)
                 image_tensor = TF.to_tensor(image)
                 
-                # Apply ImageNet normalization for models with ImageNet-pretrained encoders
-                # Network model uses EfficientNet-B4 encoder (pretrained on ImageNet)
-                # SwinUnet and SimMIM use Swin Transformer encoder (pretrained on ImageNet)
-                # Note: 'network' is the new name for the model previously called 'hybrid1'
-                # Hybrid2 uses Swin encoder, so it doesn't need ImageNet normalization
-                if self.model_type and self.model_type.lower() in ['network', 'swinunet', 'simmim']:
+                if self.model_type and self.model_type.lower() in IMAGENET_NORMALIZED_MODELS:
                     image_tensor = TF.normalize(
                         image_tensor,
                         mean=[0.485, 0.456, 0.406],  # ImageNet mean
@@ -605,12 +615,7 @@ class UDiadsBibDataset(Dataset):
                 image, mask_class = self.transform(image, mask_class)
                 image_tensor = TF.to_tensor(image)
                 
-                # Apply ImageNet normalization for models with ImageNet-pretrained encoders
-                # Network model uses EfficientNet-B4 encoder (pretrained on ImageNet)
-                # SwinUnet and SimMIM use Swin Transformer encoder (pretrained on ImageNet)
-                # Note: 'network' is the new name for the model previously called 'hybrid1'
-                # Hybrid2 uses Swin encoder, so it doesn't need ImageNet normalization
-                if self.model_type and self.model_type.lower() in ['network', 'swinunet', 'simmim']:
+                if self.model_type and self.model_type.lower() in IMAGENET_NORMALIZED_MODELS:
                     image_tensor = TF.normalize(
                         image_tensor,
                         mean=[0.485, 0.456, 0.406],  # ImageNet mean
