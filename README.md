@@ -52,7 +52,7 @@ Additional architectural components investigated in ablation: SimMIM pretraining
 ## Experimental Setup
 
 - Patch-based training/inference at 224×224, AdamW optimizer, reduce-on-plateau LR schedule, combined weighted cross-entropy + Dice loss.
-- Single NVIDIA RTX 4070 Laptop GPU (8GB VRAM); batch size 4–32 depending on model size.
+- Hardware: most experiments ran as Slurm jobs on FAU's HPC cluster (NVIDIA A100, V100 and RTX 3080), and a few on a laptop with an RTX 4070 (8 GB). The thesis text mentions only the laptop. Batch size 4–32 depending on model size.
 - Evaluation: precision, recall, F1, IoU — macro-averaged per class then per manuscript, following the U-DIADS-Bib/DIVA-HisDB benchmark protocols.
 
 ## Repository Structure
